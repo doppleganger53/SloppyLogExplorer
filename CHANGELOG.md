@@ -4,6 +4,8 @@ All notable changes to Sloppy Log Explorer are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-27
+
 ### Added
 
 - Add daily and monthly reception history with a scrubbable map and pinned cell trends (#51). Both HeatMap views share the selected basemap, support automatic or manual gradient limits, and offer 5 m and 2 m grids (#53–55).
@@ -24,6 +26,7 @@ All notable changes to Sloppy Log Explorer are documented in this file.
 
 ### Fixed
 
+- Filter out GPS fixes with implausible speeds or locations more than 10 km from the flying site in both HeatMap views. Reception history opens on the usual flying area, and Fit site restores that view (#56).
 - Keep mostly horizontal telemetry zooms on the time axis, including when the pointer crosses a chart edge (#47).
 - Recover from temporary imagery tile failures while the map camera stays in place (#48).
 
