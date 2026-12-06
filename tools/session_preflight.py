@@ -59,7 +59,7 @@ def get_current_branch() -> str:
 
 
 def is_worktree_dirty() -> bool:
-    return bool(run_git(["status", "--porcelain"]))
+    return bool(run_git(["status", "--porcelain", "--untracked-files=normal"]))
 
 
 def build_recommended_branch(issue_kind: str, issue_number: str, slug: str) -> str:
@@ -76,9 +76,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--issue-number")
     parser.add_argument("--issue-kind", choices=sorted(ISSUE_KIND_TO_PREFIX))
     parser.add_argument("--slug")
+    parser.add_argument("--target-branch", help="Verified issue branch. Defaults to the branch derived from kind, number and slug.")
+    parser.add_argument("--resume", action="store_true", help="Confirm all local edits were reviewed and belong to the issue being resumed.")
     parser.add_argument("--version", help="Expected release version. Defaults to pyproject.toml.")
     args = parser.parse_args(argv)
 
+    if args.mode != "issue" and (args.target_branch is not None or args.resume):
+        parser.error("--target-branch and --resume are only valid with --mode issue.")
     if args.mode == "issue":
         missing = [
             name
@@ -95,6 +99,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--issue-number must contain digits only.")
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.slug):
             parser.error("--slug must be lowercase kebab-case (a-z, 0-9, hyphen).")
+        if args.target_branch is not None and not args.target_branch.strip():
+            parser.error("--target-branch must name a branch.")
         if args.version:
             parser.error("--version is only valid with --mode release.")
     elif args.mode == "release":
@@ -119,11 +125,11 @@ def run_preflight(args: argparse.Namespace) -> int:
 
     print(f"Checkout: {checkout}")
     if args.mode == "issue":
-        recommended = build_recommended_branch(args.issue_kind, args.issue_number, args.slug)
+        target = args.target_branch or build_recommended_branch(args.issue_kind, args.issue_number, args.slug)
         print("Mode: issue")
         print(f"Current branch: {branch or '(detached HEAD)'}")
         print(f"Worktree dirty: {'yes' if dirty else 'no'}")
-        print(f"Recommended issue branch: {recommended}")
+        print(f"Expected issue branch: {target}")
         if not branch:
             print("Result: BLOCKED")
             print("Issue-linked work requires a branch. Switch from detached HEAD before editing.")
@@ -131,13 +137,21 @@ def run_preflight(args: argparse.Namespace) -> int:
         if branch == "main":
             print("Result: BLOCKED")
             print("Issue-linked work cannot mutate on 'main'.")
-            print(f'Create/switch branch: git -C "{checkout}" checkout -b {recommended}')
-            print(f'If branch exists: git -C "{checkout}" checkout {recommended}')
             return 2
-        if branch != recommended:
-            print("Result: PASS_WITH_WARNING")
-            print(f"Current branch differs from recommended branch '{recommended}'.")
-            return 0
+        if branch != target:
+            print("Result: BLOCKED")
+            print("Select the verified issue branch's worktree before editing.")
+            return 2
+        if args.resume and branch.startswith("release/"):
+            print("Result: BLOCKED")
+            print("--resume cannot be used on a release branch.")
+            return 2
+        if dirty:
+            if not args.resume:
+                print("Result: BLOCKED")
+                print("Use --resume only after reviewing all local changes and confirming they belong to this issue.")
+                return 2
+            print("Resuming issue work with local changes acknowledged by the caller.")
         print("Result: PASS")
         return 0
 
@@ -171,7 +185,7 @@ def run_preflight(args: argparse.Namespace) -> int:
     print(f"Worktree dirty: {'yes' if dirty else 'no'}")
     print("Result: PASS")
     if branch == "main":
-        print("Reminder: Non-issue work on 'main' is allowed, but ask the user before mutating files.")
+        print("Reminder: Use a local working branch for edits unless the user explicitly requested 'main'.")
     return 0
 
 

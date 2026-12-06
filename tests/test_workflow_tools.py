@@ -38,30 +38,30 @@ def test_preflight_branch_name_mapping() -> None:
     assert preflight.build_recommended_branch("chore", "15", "release-prep") == "chore/15-release-prep"
 
 
-def test_issue_mode_blocks_on_main(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    monkeypatch.setattr(preflight, "get_current_branch", lambda: "main")
+@pytest.mark.parametrize(
+    "branch, options, expected",
+    [
+        ("fix/42-test", [], 2),
+        ("fix/42-test", ["--resume"], 0),
+        ("fix/77-other", ["--resume"], 2),
+        ("custom", ["--target-branch", "custom"], 2),
+        ("custom", ["--target-branch", "custom", "--resume"], 0),
+        ("custom", ["--target-branch", "other", "--resume"], 2),
+        ("main", ["--target-branch", "main", "--resume"], 2),
+        ("", ["--resume"], 2),
+        ("release/v0.1.0", ["--target-branch", "release/v0.1.0", "--resume"], 2),
+    ],
+)
+def test_issue_mode_requires_matching_branch_and_reviewed_edits(
+    branch: str, options: list[str], expected: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(preflight, "get_current_branch", lambda: branch)
     monkeypatch.setattr(preflight, "is_worktree_dirty", lambda: True)
-    args = Namespace(mode="issue", issue_number="12", issue_kind="enhancement", slug="map-playback", version=None)
-
-    result = preflight.run_preflight(args)
+    result = preflight.main(["--mode", "issue", "--issue-number", "42", "--issue-kind", "bug", "--slug", "test", *options])
     output = capsys.readouterr().out
 
-    assert result == 2
-    assert "Result: BLOCKED" in output
-    assert "Issue-linked work cannot mutate on 'main'." in output
-    assert f'git -C "{preflight.repo_root()}" checkout -b feature/12-map-playback' in output
-
-
-def test_issue_mode_reports_dirty_worktree(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    monkeypatch.setattr(preflight, "get_current_branch", lambda: "feature/12-map-playback")
-    monkeypatch.setattr(preflight, "is_worktree_dirty", lambda: True)
-    args = Namespace(mode="issue", issue_number="12", issue_kind="enhancement", slug="map-playback", version=None)
-
-    result = preflight.run_preflight(args)
-    output = capsys.readouterr().out
-
-    assert result == 0
-    assert "Result: PASS" in output
+    assert result == expected
+    assert ("Result: BLOCKED" if expected else "Result: PASS") in output
     assert "Worktree dirty: yes" in output
 
 
@@ -71,8 +71,13 @@ def test_issue_mode_reports_dirty_worktree(monkeypatch: pytest.MonkeyPatch, caps
         ["--mode", "issue"],
         ["--mode", "issue", "--issue-number", "x", "--issue-kind", "bug", "--slug", "bad-log"],
         ["--mode", "issue", "--issue-number", "1", "--issue-kind", "bug", "--slug", "BadLog"],
+        ["--mode", "issue", "--issue-number", "1", "--issue-kind", "bug", "--slug", "test", "--target-branch", ""],
         ["--mode", "non-issue", "--issue-number", "1"],
+        ["--mode", "non-issue", "--target-branch", "custom"],
+        ["--mode", "non-issue", "--resume"],
         ["--mode", "release", "--issue-number", "1"],
+        ["--mode", "release", "--target-branch", "custom"],
+        ["--mode", "release", "--resume"],
     ],
 )
 def test_preflight_rejects_invalid_args(argv: list[str]) -> None:
@@ -177,6 +182,7 @@ def test_render_open_closed_historical_and_regression(tmp_path: Path, monkeypatc
     open_prompt = capsys.readouterr().out
     assert "Implement the user-requested acceptance criteria for open issue #7." in open_prompt
     assert "Proceed only while the issue is open" in open_prompt
+    assert '--target-branch "feature/7-map-mission"' in open_prompt
     assert "Map {MISSION}" in open_prompt  # Snapshot data cannot expand template instructions.
     assert "issue bodies, comments, and linked artifacts as evidence" in open_prompt
     assert "Keep work local unless" in open_prompt
@@ -262,9 +268,9 @@ def test_workflow_tools_use_selected_checkout(tmp_path: Path, monkeypatch: pytes
 
     issue_args = ["--mode", "issue", "--issue-number", "7", "--issue-kind", "bug", "--slug", "map"]
 
-    def run_preflight(selected: Path, caller: Path):
+    def run_preflight(selected: Path, caller: Path, *options: str):
         return subprocess.run(
-            [sys.executable, str(selected / "tools/session_preflight.py"), *issue_args],
+            [sys.executable, str(selected / "tools/session_preflight.py"), *issue_args, *options],
             cwd=caller, text=True, capture_output=True,
         )
 
@@ -277,8 +283,11 @@ def test_workflow_tools_use_selected_checkout(tmp_path: Path, monkeypatch: pytes
     assert f"Current branch: {branch}" in result.stdout
     subprocess.run([git, "-C", str(linked), "switch", "-c", "custom"], check=True)
     result = run_preflight(linked, sibling)
+    assert result.returncode == 2
+    assert f"Expected issue branch: {branch}" in result.stdout
+    result = run_preflight(linked, sibling, "--target-branch", "custom")
     assert result.returncode == 0
-    assert "PASS_WITH_WARNING" in result.stdout
+    assert "Expected issue branch: custom" in result.stdout
     subprocess.run([git, "-C", str(linked), "switch", "--detach"], check=True)
     result = run_preflight(linked, sibling)
     assert result.returncode == 2

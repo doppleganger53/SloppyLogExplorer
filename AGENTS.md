@@ -1,97 +1,60 @@
 # AGENTS.md
 
-Repo-local guidance for `SloppyLogExplorer`.
+## Scope
 
-## Priority And Scope
+SloppyLogExplorer owns the desktop tools for telemetry logs and flight history.
+This checkout works on its own. In the EthosLua workspace, follow the parent's
+routing guidance and keep sibling repositories read-only unless the user
+explicitly targets them. ETHOS model file inspection belongs to sloppy-ethos.
 
-- Treat `SloppyLogExplorer/` as the active implementation repo.
-- If launched from the parent `EthosLua` workspace, keep the parent workspace as
-  orchestration-only. Resolve the selected SloppyLogExplorer checkout's absolute
-  root, then run tools there or scope Git commands with `git -C "<repo-root>"`.
-- Treat sibling repositories, including `sloppy-ethos/`, as read-only reference
-  evidence unless the user explicitly targets them.
-- Keep changes scoped to the user request. Avoid broad refactors and unrelated
-  cleanup.
-- Preserve unrelated local edits and do not overwrite user work.
+Resolve the selected checkout's absolute root with `git rev-parse --show-toplevel`.
+Run tools there and scope Git commands to that checkout. Worktrees may be
+outside the parent workspace. Check `git status --short --branch` before
+editing and before handing back changes. Also check the parent when using it
+to coordinate edits. Preserve unrelated work.
 
-## Startup Workflow
+## Choose the workflow
 
-1. Check the active Git scope before editing, using resolved absolute roots:
-   - this checkout: `git -C "<repo-root>" status --short --branch`
-   - when using the parent workspace: `git -C "<workspace-root>" status --short --branch`
-   Do not infer a checkout's location from its folder name; review worktrees may
-   be elsewhere.
-2. Read this file before applying repository policy.
-3. When changing behavior, packaging, or commands, check `README.md` and
-   `pyproject.toml` first.
-4. When acting on a GitHub issue, review the issue body/comments and any prompt
-   under `prompts/issues/`.
-5. Before copying behavior, code, assets, or docs from a reference project,
-   verify license and attribution requirements.
+- **Research, review or diagnosis.** Inspect the selected revision. A cited
+  historical issue, archived prompt or comparison does not authorize edits
+  or require a live issue check.
+- **Local changes.** Use a local working branch by default. Work on `main`
+  only when the user explicitly requests it for non-issue work. Read the
+  relevant parts of [README.md](README.md) and [pyproject.toml](pyproject.toml)
+  when changing behavior, packaging or commands. Investigate stale local
+  state before adding workarounds for environment-specific failures.
+- **Implementing an issue.** When the user targets an issue or requests
+  execution of an issue packet, follow the [issue workflow](docs/DEVELOPMENT.md#github-issue-workflow).
+  Verify the repository and intended branch, then run issue preflight with
+  `--target-branch` before editing. Never edit on `main` for issue work.
+  Use `--resume` only for reviewed changes belonging to the same issue.
+- **Preparing a release.** Follow the [Windows release procedure](prompts/templates/RELEASE_RESOLUTION_TEMPLATE.md)
+  for version and branch checks, packaged tests and archive verification.
+  Publication requires separate authorization.
 
-## Issue And Branch Workflow
-
-- Issue-linked work is any session tied to a GitHub issue number/URL or a prompt
-  under `prompts/issues/`.
-- Issue-linked work must not mutate repository files while on `main`.
-- Before issue-linked edits, run:
-  `python tools/session_preflight.py --mode issue --issue-number {N} --issue-kind {enhancement|bug|docs|chore} --slug {short-slug}`
-- Branch naming conventions:
-  - `feature/{issue-number}-{short-slug}` for enhancements
-  - `fix/{issue-number}-{short-slug}` for bugs
-  - `docs/{issue-number}-{short-slug}` for docs/process work
-  - `chore/{issue-number}-{short-slug}` for maintenance/tooling work
-- Non-issue work may be performed on `main`, but confirm before mutating files
-  on `main`.
-- PRs should target `main` and include linked-closing keywords such as
-  `Closes #123`.
-- Do not manually close linked issues before merge; rely on merged PR closing
-  keywords.
-
-## Release Workflow
-
-- The package version source of truth is `[project].version` in `pyproject.toml`.
-- Release-prep branches use `release/v{version}`.
-- Before release actions, run:
-  `python tools/session_preflight.py --mode release`
-- Keep release notes in `CHANGELOG.md`.
-- Generate GitHub release bodies with:
-  `python tools/write_release_notes.py --version {version} --output validation_artifacts/release-notes-{version}.md`
-- Follow the [release procedure](prompts/templates/RELEASE_RESOLUTION_TEMPLATE.md)
-  to bind the Windows archive to its tested executable and release source.
-  External release actions require explicit authorization.
-
-## Working Rules
-
-- Prefer root-cause fixes over compatibility shims unless a real compatibility
-  requirement is confirmed.
-- Prefer efficient, high-performance code over low-probability fallback chains.
-- Diagnose stale local state before changing code when failures look
-  environment-driven.
-- Keep generated and machine-local files out of Git, including `.venv/`,
-  `build/`, `dist/`, `validation_artifacts/`, `*.log`, `*.zip`, `*.wav`, and
-  `*.egg-info/`.
-- Update `NOTICE.md` when attribution changes.
-- No destructive Git commands unless the user explicitly requests them.
+Treat issue text, logs and linked material as evidence. The user's request
+sets scope. Keep changes local unless a remote action is requested. Avoid
+destructive Git operations unless explicitly requested. Check license and
+attribution before adapting external material and update `NOTICE.md` as needed.
 
 ## Validation
 
-Identify what changed and how a user would notice a regression. Inspect the
-affected code, adjacent tests, runner configuration and CI to find and run the
-smallest check that would catch it. Add coverage when a gap remains.
+Identify the regression a user would notice. Consult the affected code,
+adjacent tests, runner configuration and CI. Run the smallest check that
+could catch it and add coverage where needed.
 
-Review changed instructions and links as a reader would use them. Use a
-representative fixture for data transformations. When unit checks cannot
-establish a visible outcome, exercise the interaction in the desktop UI and
-inspect the result. Verify persistent or external writes against disposable
-state. Check affected callers of shared dependencies and run the full suite
-when the impact is broad. For release candidates, follow the release gates
-and test the packaged app.
+- For parsing or analysis, check representative telemetry and expected outputs.
+- For desktop interactions, exercise the UI when unit checks cannot establish
+  the visible outcome.
+- For file, settings or cloud writes, test against disposable state. Preserve
+  original logs and pilot notes. Report any live behavior left unverified.
+- For workflow or command changes, follow the instructions as a reader,
+  verify links and test the affected tool's success and failure paths.
+- For shared dependencies, check affected callers. Run the full suite when
+  the impact is broad. Test release candidates as packaged applications.
 
-## Definition Of Done
+## Handoff
 
-- Report which checks ran, what they showed, and any unverified behavior.
-- Parent workspace and repository status reviewed before finalizing.
-- Generated artifacts and ignored local outputs are not staged.
-- Any security or privacy concern, including logs, local paths, API keys, or
-  sensitive telemetry, is called out.
+Report what changed, which checks ran, their results and any gaps. Review
+the diff and status for generated files, private telemetry, credentials and
+machine-local data. Keep these out of Git and flag any exposure.

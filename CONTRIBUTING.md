@@ -2,26 +2,18 @@
 
 ## Workflow
 
-1. Start from the latest `main`.
-2. For issue-linked work, create a short-lived branch:
-   - `feature/{issue-number}-{short-slug}` for enhancements
-   - `fix/{issue-number}-{short-slug}` for bugs
-   - `docs/{issue-number}-{short-slug}` for docs/process changes
-   - `chore/{issue-number}-{short-slug}` for maintenance/tooling
-3. Run issue preflight before editing:
-   `python tools/session_preflight.py --mode issue --issue-number {N} --issue-kind {kind} --slug {short-slug}`
-4. Keep changes focused on one concern.
-5. Open a PR into `main` and include linked-closing keywords such as
-   `Closes #123`.
-6. Do not manually close linked issues before merge.
+Use a local working branch for experiments. For issue implementation,
+follow the [issue workflow](docs/DEVELOPMENT.md#github-issue-workflow)
+to select the branch and run preflight before editing. Keep changes focused
+on one concern and target `main` when sharing a PR.
 
 ## Creating Issues
 
 - Use the GitHub issue templates under `.github/ISSUE_TEMPLATE/`.
 - Include acceptance criteria and validation notes.
 - For bugs, include environment details and sanitized logs or screenshots.
-- To create a local implementation prompt for an existing issue, run:
-  `python tools/render_issue_prompt.py --issue-number {N} --issue-kind {kind}`
+- See the [packet guide](prompts/issues/README.md) to preview or save a
+  local implementation prompt for an existing issue.
 
 ## Validation
 

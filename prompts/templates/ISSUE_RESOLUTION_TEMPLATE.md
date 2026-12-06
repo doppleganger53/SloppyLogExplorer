@@ -13,7 +13,7 @@ Replace all `{...}` placeholders before execution.
 - Issue kind: `{ISSUE_KIND}` (`enhancement` | `bug` | `docs` | `chore`)
 - Short slug: `{SHORT_SLUG}`
 - Snapshot date: `{YYYY-MM-DD}`
-- Target branch: `{TARGET_BRANCH}`
+- Proposed branch at snapshot time: `{TARGET_BRANCH}`
 
 ## Mission
 
@@ -30,11 +30,10 @@ user requests a specific remote action.
 2. Read `AGENTS.md`, `README.md`, and `pyproject.toml`.
 3. Refresh issue state and linked PRs in the repository identified by the
    issue URL. {STATE_CHECK} Review relevant comments and artifacts.
-4. Run:
-   `python tools/session_preflight.py --mode issue --issue-number {ISSUE_NUMBER} --issue-kind {ISSUE_KIND} --slug {SHORT_SLUG}`
-5. Confirm branch and status:
-   - `git branch --show-current`
-   - `git status --short --branch`
+4. Follow the GitHub Issue Workflow in `docs/DEVELOPMENT.md`. Replace the
+   proposed branch below if the verified issue branch differs. Run in that
+   checkout before editing.
+   `python tools/session_preflight.py --mode issue --issue-number {ISSUE_NUMBER} --issue-kind {ISSUE_KIND} --slug {SHORT_SLUG} --target-branch "{TARGET_BRANCH}"`
 
 ## Repo Context To Load
 
@@ -73,5 +72,5 @@ Return:
 
 - Acceptance criteria satisfied.
 - Required validation completed in this session or explicitly reported.
-- Workspace and repo status reviewed for generated artifacts and sensitive data.
+- Checkout status reviewed for generated artifacts and sensitive data.
 - No unrelated cleanup or reference-repo mutation.
