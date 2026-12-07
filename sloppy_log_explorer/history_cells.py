@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import numpy as np
 import pandas as pd
 
+from .heatmap_cubes import HeightCoverage, bin_reception_cubes, empty_height_coverage
 from .models import LoadedLog
 from .reception import (
     _row_median,
@@ -26,17 +27,21 @@ _RECEPTION_CHANNEL = re.compile(
 )
 
 
+def _reception_channels(log: LoadedLog) -> dict[str, tuple[str, ...]]:
+    numeric = set(log.numeric_columns)
+    return {
+        name: columns for name, columns in logical_telemetry_groups(log.dataframe.columns).items()
+        if _RECEPTION_CHANNEL.search(name) and numeric.intersection(columns)
+    }
+
+
 def bin_history_recording(
     log: LoadedLog, site_center: tuple[float, float],
     *, grid_origin: tuple[float, float] | None = None,
 ) -> dict[str, dict[str, list[list[float | int]]]]:
     """Return [east index, north index, median, sample count] per observed cell."""
     grids: dict[str, dict[str, list[list[float | int]]]] = {"5": {}, "2": {}}
-    numeric = set(log.numeric_columns)
-    channels = {
-        name: columns for name, columns in logical_telemetry_groups(log.dataframe.columns).items()
-        if _RECEPTION_CHANNEL.search(name) and numeric.intersection(columns)
-    }
+    channels = _reception_channels(log)
     if not channels:
         return grids
 
@@ -65,6 +70,24 @@ def bin_history_recording(
             if observed:
                 grids[str(cell_size)][name] = observed
     return grids
+
+
+def bin_history_cubes(
+    log: LoadedLog,
+    site_center: tuple[float, float],
+    grid_origin: tuple[float, float],
+    channel: str,
+    cell_size: float,
+    height_source: str,
+    check_cancelled: Callable[[], None],
+) -> tuple[list[list[int | float]], HeightCoverage]:
+    columns = _reception_channels(log).get(channel)
+    if not columns:
+        return [], empty_height_coverage()
+    fixes, _ = heatmap_gps_rows(log, site_center)
+    rows = [row for row, _, _ in fixes]
+    values = _row_median(log.dataframe, columns).iloc[rows].to_numpy(dtype=float, na_value=np.nan)
+    return bin_reception_cubes(log, fixes, values, grid_origin, cell_size, height_source, check_cancelled)
 
 
 def history_site_bounds(logs: Iterable[dict]) -> list[float] | None:
