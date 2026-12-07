@@ -281,6 +281,11 @@ __BASEMAP_RUNTIME__
     let mapState = "loading";
     let mapError = null;
     let layersAdded = false;
+    let styleReady = false;
+
+    function isBaseStyleReady() {
+      return Boolean(map && (styleReady || map.isStyleLoaded() || (map.style && map.style._loaded)));
+    }
     let popup = null;
     let featureCollection = {type: "FeatureCollection", features: []};
     let dataBounds = null;
@@ -763,7 +768,7 @@ __BASEMAP_RUNTIME__
 
     function addReceptionLayers() {
       if (layersAdded) return true;
-      if (!map || !map.isStyleLoaded()) return false;
+      if (!isBaseStyleReady()) return false;
       const range = valueRange();
       map.addSource("reception-cells", {type: "geojson", data: featureCollection});
       map.addLayer({
@@ -941,6 +946,7 @@ __BASEMAP_RUNTIME__
           setStatus(`Reception map error: ${mapError}`, "error");
         }
       };
+      map.once("style.load", () => { styleReady = true; });
       map.once("style.load", revealCells);
       map.once("load", revealCells);
       map.once("idle", () => refreshMapViewport({fit: false}));

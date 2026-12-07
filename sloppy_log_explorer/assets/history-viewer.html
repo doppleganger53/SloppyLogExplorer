@@ -550,6 +550,7 @@ function applyTiles(value) {
     $("attribution").hidden = offline;
     $("mapbox").classList.toggle("grid",offline);
     if (offline) {
+        if (typeof cancelImageryRevalidations === "function") cancelImageryRevalidations();
         if (map) { map.remove(); map = null; window.__sloppyReceptionDebugMap = null; }
         return;
     }
