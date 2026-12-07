@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -146,7 +147,9 @@ def run_protocol_checks(root: Path) -> None:
                 self.send_header("Access-Control-Expose-Headers", "Date, Age, ETag, Cache-Control, X-Imagery-Acquisition-Date")
                 self.send_header("Date", self.date_time_string(time.time()))
                 self.send_header("ETag", str(expected_etag))
-                self.send_header("Cache-Control", str(cfg.get("control", "max-age=0")))
+                headers = cfg.get("headers304", {"Cache-Control": cfg.get("control", "max-age=0")})
+                for name, value in headers.items():
+                    self.send_header(name, str(value))
                 self.end_headers()
                 return
 
@@ -300,7 +303,10 @@ def run_protocol_checks(root: Path) -> None:
             target_page,
             f"""window.map = {{refreshTiles() {{
               window.refreshedColor = loadTile({{url: {url}}}, new AbortController())
-                .then(tileColor, error => String(error));
+                .then(result => {{
+                  window.refreshedTileExpires = result.expires;
+                  return tileColor(result);
+                }}, error => String(error));
             }}}}; true;""",
         )
 
@@ -593,6 +599,22 @@ def run_protocol_checks(root: Path) -> None:
         assert load(page, "/nocache-304") == "failed"
         failing.clear()
 
+        # A partial 304 cannot remove stored restrictions, even for an old row
+        # that predates storage of the raw policy headers.
+        for path, old_row in (("/partial-304", False), ("/partial-304-old-row", True)):
+            tile_config[path] = {"body": green, "control": "no-cache, must-revalidate", "etag": '"partial"'}
+            assert load(page, path) == green_color
+            wait_idle(page)
+            if old_row:
+                modify_cached_tile(path, "delete tile.policyHeaders;")
+            tile_config[path]["headers304"] = {"Expires": formatdate(time.time() + 3600, usegmt=True)}
+            assert load(page, path) == green_color
+            wait_idle(page)
+            assert _run_js(page, "Date.parse(window.loadedTileExpires)") == 0
+            tile_config[path] = {"body": magenta, "control": "max-age=3600", "etag": '"partial-new"'}
+            assert load(page, path) == "220,30,190,255"
+            assert counts[path] == 3
+
         # An intact validator can still point at a locally corrupt cached body.
         tile_config["/corrupt-304"] = {
             "body": green, "control": "no-cache", "etag": '"corrupt"', "acq_date": "2025-05-01"
@@ -742,7 +764,12 @@ def run_protocol_checks(root: Path) -> None:
                 break
         assert load(page_no_db, "/sz-d") == "100,110,120,255"
 
-        for path, control in (("/write-failure", "max-age=0"), ("/no-store-update", "no-store")):
+        for path, control in (
+            ("/write-failure", "max-age=0"),
+            ("/no-store-update", "no-store"),
+            ("/no-cache-update", "no-cache"),
+            ("/stale-update", "max-age=0, stale-while-revalidate=10"),
+        ):
             open_map(page, f"update-origin-{path[1:]}", "{recheckIntervalMs: 0}")
             open_map(page2, f"update-peer-{path[1:]}", "{recheckIntervalMs: 60000}")
             track_visible_tile(page, path)
@@ -768,12 +795,18 @@ def run_protocol_checks(root: Path) -> None:
             assert load(page, path, visible=True) == green_color
             wait_idle(page)
             assert refreshed_color(page) == "220,30,190,255"
-            if control == "no-store":
-                assert refreshed_color(page2) == "220,30,190,255"
-                assert counts[path] == 3
-            else:
+            if path == "/write-failure":
                 assert _run_js(page2, "window.refreshedColor === undefined") is True
                 assert load(page2, path, visible=True) == green_color
+                continue
+            assert refreshed_color(page2) == "220,30,190,255"
+            if path == "/stale-update":
+                for target in (page, page2):
+                    deadline = _run_js(target, "Date.parse(window.refreshedTileExpires) - Date.now()")
+                    assert 0 < deadline <= 10_000
+                assert counts[path] == 2
+            else:
+                assert counts[path] == 3
     finally:
         server.shutdown()
         server.server_close()

@@ -620,18 +620,23 @@ IMAGERY_TILE_JAVASCRIPT = r"""
 
       function cacheEntry(url, blob, response, requestedAt, existing = null, options = {}) {
         const headers = response.headers;
-        const rawControl = headers.get("cache-control");
-        const cc = parseCacheControl(rawControl);
-        const pragma = (headers.get("pragma") || "").toLowerCase();
+        const storedPolicy = options.notModified ? existing?.policyHeaders : null;
+        const policyHeaders = {
+          control: headers.get("cache-control") ?? storedPolicy?.control ?? null,
+          expires: headers.get("expires") ?? storedPolicy?.expires ?? null,
+          pragma: headers.get("pragma") ?? storedPolicy?.pragma ?? null,
+        };
+        const cc = parseCacheControl(policyHeaders.control);
+        const pragma = (policyHeaders.pragma || "").toLowerCase();
         if (cc.has("no-store") || varyContainsStar(headers.get("vary")) || !blob || blob.size > maxCacheBytes) {
           return null;
         }
         const now = Date.now();
-        const noCache = cc.has("no-cache") || (!rawControl && pragma.includes("no-cache"));
+        const noCache = cc.has("no-cache") || (!policyHeaders.control && pragma.includes("no-cache"));
         const mustRevalidate = cc.has("must-revalidate");
 
         const maxAgeSeconds = parseNonNegativeSeconds(cc.get("max-age"));
-        let expires = Date.parse(headers.get("expires"));
+        let expires = Date.parse(policyHeaders.expires);
         if (maxAgeSeconds !== null) {
           // Date and Age can both be hidden by CORS, even for a near-expired
           // CDN or HTTP-cache hit. Let Chromium decide freshness in that case.
@@ -670,11 +675,11 @@ IMAGERY_TILE_JAVASCRIPT = r"""
         }
 
         const keepSaved = Boolean(options.keepSaved && existing && Number.isFinite(existing.saved));
-        const etag = headers.get("etag") || (options.inheritValidators && existing ? existing.etag || null : null);
+        const etag = headers.get("etag") || (options.notModified ? existing?.etag || null : null);
         const lastModified = headers.get("last-modified")
-          || (options.inheritValidators && existing ? existing.lastModified || null : null);
+          || (options.notModified ? existing?.lastModified || null : null);
         const captureDate = parseCaptureDate(headers)
-          || (options.inheritCaptureDate ? existing?.captureDate || null : null);
+          || (options.notModified || options.inheritCaptureDate ? existing?.captureDate || null : null);
 
         return {
           url,
@@ -687,6 +692,7 @@ IMAGERY_TILE_JAVASCRIPT = r"""
           staleIfErrorLimit,
           noCache,
           mustRevalidate,
+          policyHeaders,
           etag,
           lastModified,
           captureDate,
@@ -702,21 +708,23 @@ IMAGERY_TILE_JAVASCRIPT = r"""
         if (cc.has("no-store") || varyContainsStar(headers.get("vary"))) {
           return null;
         }
-        if (headers.has("cache-control") || headers.has("expires") || headers.has("pragma")) {
+        // Old records lack the raw directives. A partial 304 must leave their
+        // parsed policy intact until the server supplies Cache-Control again.
+        const hasPartialPolicy = headers.has("expires") || headers.has("pragma");
+        if (headers.has("cache-control") || (existing.policyHeaders && hasPartialPolicy)) {
           return cacheEntry(url, existing.blob, response, requestedAt, existing, {
             keepSaved: true,
             preserveLastUsed: true,
-            inheritValidators: true,
-            inheritCaptureDate: true,
+            notModified: true,
           });
         }
         return Object.assign({}, existing, {
           url,
           revalidatedAt: Date.now(),
+          noCache: existing.noCache || (headers.get("pragma") || "").toLowerCase().includes("no-cache"),
           etag: headers.get("etag") || existing.etag || null,
           lastModified: headers.get("last-modified") || existing.lastModified || null,
           captureDate: parseCaptureDate(headers) || existing.captureDate || null,
-          legacy: false,
           preserveLastUsed: true,
         });
       }
@@ -725,10 +733,19 @@ IMAGERY_TILE_JAVASCRIPT = r"""
         return Boolean(entry && entry.blob && !entry.noCache && Number.isFinite(entry.freshUntil) && entry.freshUntil > now);
       }
 
-      function tileResult(image, entry, reloadAt = isFresh(entry) ? entry.freshUntil : 0) {
+      function tileResult(image, entry = null, now = Date.now()) {
+        let reloadAt = 0;
+        if (isFresh(entry, now)) {
+          reloadAt = entry.freshUntil;
+        } else if (canServeStale(entry, now)) {
+          const checkAt = (entry.revalidatedAt || entry.saved || 0) + recheckIntervalMs;
+          const nextCheck = checkAt > now ? checkAt : now + Math.max(recheckIntervalMs, errorBackoffMs);
+          const staleLimit = entry.legacy ? entry.staleUntil : entry.staleWhileRevalidateLimit;
+          reloadAt = Math.min(nextCheck, staleLimit ?? Infinity);
+        }
         // MapLibre keeps a tile's previous expiry if the protocol omits it.
         // An epoch timestamp clears the timer; a future timestamp replaces it.
-        const expiry = reloadAt ? Math.max(reloadAt, Date.now() + 1000) : 0;
+        const expiry = reloadAt ? Math.max(reloadAt, now + 1000) : 0;
         return {data: image, expires: new Date(expiry).toUTCString()};
       }
 
@@ -1177,7 +1194,10 @@ IMAGERY_TILE_JAVASCRIPT = r"""
             } else if (!nextEntry) {
               broadcastTileChange(url, "refetch");
             }
-            refreshVisibleTargets(url, "updated", stored ? null : newBlob);
+            // A response requiring validation can be drawn by the page that
+            // just fetched it. Peers must follow the normal cache policy.
+            const reusable = stored && (isFresh(nextEntry) || canServeStale(nextEntry));
+            refreshVisibleTargets(url, "updated", reusable ? null : newBlob);
           });
         } catch {
           if (!signal.aborted) recordUrlErrorBackoff(url);
@@ -1332,12 +1352,12 @@ IMAGERY_TILE_JAVASCRIPT = r"""
               const image = await decodeCachedBitmap(refreshToken.blob, signal);
               if (image) {
                 recordVisibleTarget(url, sourceId, tileId);
-                return tileResult(image, null);
+                return tileResult(image);
               }
             }
             const refreshed = await lookup(url);
             signal.throwIfAborted();
-            if (refreshed && refreshed.blob) {
+            if (isFresh(refreshed) || canServeStale(refreshed)) {
               const image = await decodeCachedBitmap(refreshed.blob, signal);
               if (image) {
                 touchTile(url);
@@ -1359,14 +1379,8 @@ IMAGERY_TILE_JAVASCRIPT = r"""
           if (image) {
             touchTile(url);
             recordVisibleTarget(url, sourceId, tileId);
-            if (isFresh(cached, now)) {
-              return tileResult(image, cached, cached.freshUntil);
-            }
-            scheduleBackgroundRevalidation(url, cached);
-            const checkAt = (cached.revalidatedAt || cached.saved || 0) + recheckIntervalMs;
-            const nextCheck = checkAt > now ? checkAt : now + Math.max(recheckIntervalMs, errorBackoffMs);
-            const staleLimit = cached.legacy ? cached.staleUntil : cached.staleWhileRevalidateLimit;
-            return tileResult(image, cached, Math.min(nextCheck, staleLimit ?? Infinity));
+            if (!isFresh(cached, now)) scheduleBackgroundRevalidation(url, cached);
+            return tileResult(image, cached, now);
           }
           cached = null;
           storeTile(url, null);
