@@ -26,17 +26,25 @@ def test_imagery_retry_and_persistent_cache(tmp_path: Path) -> None:
 
 
 def test_imagery_maplibre_cache_first_and_inplace_refresh(tmp_path: Path) -> None:
+    env = {**os.environ, "APPDATA": str(tmp_path)}
+    if sys.platform == "win32" and env.get("QT_QPA_PLATFORM") == "offscreen":
+        # Windows CI has no hardware WebGL2. Use the D3D11 software adapter
+        # for the test's real MapLibre rendering and Qt's software compositor.
+        env.setdefault(
+            "QTWEBENGINE_CHROMIUM_FLAGS",
+            "--use-gl=angle --use-angle=d3d11-warp --ignore-gpu-blocklist --disable-gpu-compositing",
+        )
     subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "maplibre", str(tmp_path)],
         check=True,
         timeout=120,
-        env={**os.environ, "APPDATA": str(tmp_path)},
+        env=env,
     )
     subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "maplibre-restart", str(tmp_path)],
         check=True,
         timeout=60,
-        env={**os.environ, "APPDATA": str(tmp_path)},
+        env=env,
     )
 
 
@@ -218,6 +226,12 @@ def run_protocol_checks(root: Path) -> None:
               "nasa-gibs-raster-source": {tiles: ["https://test/gibs"]}
             }};
             const maplibregl = {addProtocol(name, handler) { window.loadTile = handler; }};
+            function tileColor(result) {
+              const ctx = new OffscreenCanvas(2, 2).getContext("2d");
+              ctx.drawImage(result.data, 0, 0);
+              result.data.close();
+              return Array.from(ctx.getImageData(0, 0, 1, 1).data).join(",");
+            }
             window.__sloppyImageryOptions = """
             + options_js
             + """;
@@ -256,8 +270,9 @@ def run_protocol_checks(root: Path) -> None:
                 return value
         raise AssertionError("Tile operation did not settle")
 
-    def load(target_page: QWebEnginePage, path: str, *, abort: bool = False) -> str:
-        url = json.dumps("sle-imagery://" + base + path)
+    def load(target_page: QWebEnginePage, path: str, *, abort: bool = False, visible: bool = False) -> str:
+        tile_path = "usgs-naip-raster-source/0/0/0/" if visible else ""
+        url = json.dumps("sle-imagery://" + tile_path + base + path)
         abort_js = "setTimeout(() => ctrl.abort(), 100);" if abort else ""
         return eval_async(
             target_page,
@@ -266,10 +281,7 @@ def run_protocol_checks(root: Path) -> None:
             const ctrl = new AbortController();
             {abort_js}
             try {{
-              const result = await loadTile({{url:{url}}}, ctrl);
-              const ctx = new OffscreenCanvas(2,2).getContext("2d");
-              ctx.drawImage(result.data,0,0);
-              return Array.from(ctx.getImageData(0,0,1,1).data).join(",");
+              return tileColor(await loadTile({{url:{url}}}, ctrl));
             }} catch (error) {{
               return error.name === "AbortError" ? "aborted" : "failed";
             }}
@@ -279,6 +291,23 @@ def run_protocol_checks(root: Path) -> None:
 
     def wait_idle(target_page: QWebEnginePage) -> None:
         assert eval_async(target_page, "(async () => { await window.__sloppyImageryLoader.whenIdle(); return true; })()") is True
+
+    def track_visible_tile(target_page: QWebEnginePage, path: str) -> None:
+        url = json.dumps("sle-imagery://usgs-naip-raster-source/0/0/0/" + base + path)
+        _run_js(
+            target_page,
+            f"""window.map = {{refreshTiles() {{
+              window.refreshedColor = loadTile({{url: {url}}}, new AbortController())
+                .then(tileColor, error => String(error));
+            }}}}; true;""",
+        )
+
+    def refreshed_color(target_page: QWebEnginePage):
+        return eval_async(
+            target_page,
+            "(async () => { while (!window.refreshedColor) await new Promise(r => setTimeout(r, 20)); "
+            "return window.refreshedColor; })()",
+        )
 
     page2 = QWebEnginePage(profile)
     page2.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
@@ -437,6 +466,10 @@ def run_protocol_checks(root: Path) -> None:
         }
         assert load(page, "/capdate") == green_color
         wait_idle(page)
+        # Identical undated bytes keep the known acquisition date for later comparisons.
+        tile_config["/capdate"] = {"body": green, "control": "max-age=0"}
+        assert load(page, "/capdate") == green_color
+        wait_idle(page)
         # Older acquisition date with NEWER HTTP Date/Last-Modified must be rejected!
         tile_config["/capdate"] = {
             "body": magenta,
@@ -517,6 +550,7 @@ def run_protocol_checks(root: Path) -> None:
         failing.clear()
 
         # 1b) no-cache with ETag + 304 Not Modified succeeds in foreground
+        open_map(page, "foreground-validation", "{recheckIntervalMs: 60000}")
         tile_config["/nocache-304"] = {"body": green, "control": "no-cache", "etag": '"nc-1"'}
         assert load(page, "/nocache-304") == green_color
         wait_idle(page)
@@ -525,6 +559,32 @@ def run_protocol_checks(root: Path) -> None:
         failing.add("/nocache-304")
         assert load(page, "/nocache-304") == "failed"
         failing.clear()
+
+        # An intact validator can still point at a locally corrupt cached body.
+        tile_config["/corrupt-304"] = {"body": green, "control": "no-cache", "etag": '"corrupt"'}
+        assert load(page, "/corrupt-304") == green_color
+        wait_idle(page)
+        assert eval_async(
+            page,
+            f"""new Promise(resolve => {{
+              const open = indexedDB.open("sloppy-imagery-v1", 3);
+              open.onsuccess = () => {{
+                const db = open.result;
+                const tx = db.transaction("tiles", "readwrite");
+                const store = tx.objectStore("tiles");
+                const read = store.get({json.dumps(base + "/corrupt-304")});
+                read.onsuccess = () => {{
+                  const tile = read.result;
+                  if (!tile) {{ resolve(false); return; }}
+                  tile.blob = new Blob([new Uint8Array(tile.size)], {{type: "image/png"}});
+                  store.put(tile);
+                }};
+                tx.oncomplete = () => {{ db.close(); resolve(true); }};
+              }};
+            }})""",
+        ) is True
+        assert load(page, "/corrupt-304") == green_color
+        assert counts["/corrupt-304"] == 3 and conditional_counts["/corrupt-304"] == 1
 
         # 6) Byte budget, mixed sizes, LRU access, replacement, removal, and multi-doc writes
         small_a = _make_padded_png(10, 20, 30, 1000)
@@ -641,16 +701,12 @@ def run_protocol_checks(root: Path) -> None:
         # 7) Unavailable storage (indexedDB throws) still loads tiles from network
         page_no_db = QWebEnginePage(profile)
         page_no_db.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
-        no_db_html = (
-            """<script>
-            Object.defineProperty(window, "indexedDB", {get() { throw new DOMException("blocked", "SecurityError"); }});
-            const basemapConfig = {sources: {"usgs-naip-raster-source": {tiles: []}, "nasa-gibs-raster-source": {tiles: []}}};
-            const maplibregl = {addProtocol(name, handler) { window.loadTile = handler; }};
-            """
-            + IMAGERY_TILE_JAVASCRIPT
-            + """
-            installImageryTileLoader();
-            </script>"""
+        no_db_html = make_doc().replace(
+            "<script>",
+            """<script>Object.defineProperty(window, "indexedDB", {
+              get() { throw new DOMException("blocked", "SecurityError"); }
+            });""",
+            1,
         )
         no_db_path = root / "no-db.html"
         no_db_path.write_text(no_db_html, encoding="utf-8")
@@ -660,6 +716,39 @@ def run_protocol_checks(root: Path) -> None:
             if _run_js(page_no_db, "typeof loadTile === 'function'"):
                 break
         assert load(page_no_db, "/sz-d") == "100,110,120,255"
+
+        for path, control in (("/write-failure", "max-age=0"), ("/no-store-update", "no-store")):
+            open_map(page, f"update-origin-{path[1:]}", "{recheckIntervalMs: 0}")
+            open_map(page2, f"update-peer-{path[1:]}", "{recheckIntervalMs: 60000}")
+            track_visible_tile(page, path)
+            track_visible_tile(page2, path)
+            tile_config[path] = {"body": green, "control": "max-age=0"}
+            assert load(page2, path, visible=True) == green_color
+            wait_idle(page2)
+
+            if path == "/write-failure":
+                # A duplicate-key put fails asynchronously and rolls back the replacement.
+                _run_js(
+                    page,
+                    f"""const put = IDBObjectStore.prototype.put;
+                    IDBObjectStore.prototype.put = function (record) {{
+                      if (this.name === "tiles" && record.url === {json.dumps(base + path)}) {{
+                        return this.add(record);
+                      }}
+                      return put.call(this, record);
+                    }}; true;""",
+                )
+
+            tile_config[path] = {"body": magenta, "control": control}
+            assert load(page, path, visible=True) == green_color
+            wait_idle(page)
+            assert refreshed_color(page) == "220,30,190,255"
+            if control == "no-store":
+                assert refreshed_color(page2) == "220,30,190,255"
+                assert counts[path] == 3
+            else:
+                assert _run_js(page2, "window.refreshedColor === undefined") is True
+                assert load(page2, path, visible=True) == green_color
     finally:
         server.shutdown()
         server.server_close()

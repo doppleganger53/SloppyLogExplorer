@@ -674,7 +674,7 @@ IMAGERY_TILE_JAVASCRIPT = r"""
         const lastModified = headers.get("last-modified")
           || (options.inheritValidators && existing ? existing.lastModified || null : null);
         const captureDate = parseCaptureDate(headers)
-          || (options.inheritValidators && existing ? existing.captureDate || null : null);
+          || (options.inheritCaptureDate ? existing?.captureDate || null : null);
 
         return {
           url,
@@ -707,6 +707,7 @@ IMAGERY_TILE_JAVASCRIPT = r"""
             keepSaved: true,
             preserveLastUsed: true,
             inheritValidators: true,
+            inheritCaptureDate: true,
           });
         }
         return Object.assign({}, existing, {
@@ -1128,7 +1129,7 @@ IMAGERY_TILE_JAVASCRIPT = r"""
               const updatedMeta = cacheEntry(url, current.blob, response, requestedAt, current, {
                 keepSaved: true,
                 preserveLastUsed: true,
-                inheritValidators: false,
+                inheritCaptureDate: true,
               });
               await storeTile(url, updatedMeta);
               return;
@@ -1161,22 +1162,15 @@ IMAGERY_TILE_JAVASCRIPT = r"""
             }
 
             clearBackoff(url);
-            const nextEntry = cacheEntry(url, newBlob, response, requestedAt, current, {
-              keepSaved: false,
-              preserveLastUsed: false,
-              inheritValidators: false,
-            });
-            if (nextEntry) {
-              await storeTile(url, nextEntry);
-              if (signal.aborted) return;
+            const nextEntry = cacheEntry(url, newBlob, response, requestedAt);
+            const stored = await storeTile(url, nextEntry);
+            if (signal.aborted) return;
+            if (stored) {
               broadcastTileChange(url, "updated");
-              refreshVisibleTargets(url, "updated");
-            } else {
-              await storeTile(url, null);
-              if (signal.aborted) return;
-              broadcastTileChange(url, "removed");
-              refreshVisibleTargets(url, "updated", newBlob);
+            } else if (!nextEntry) {
+              broadcastTileChange(url, "refetch");
             }
+            refreshVisibleTargets(url, "updated", stored ? null : newBlob);
           });
         } catch {
           if (!signal.aborted) recordUrlErrorBackoff(url);
@@ -1353,7 +1347,8 @@ IMAGERY_TILE_JAVASCRIPT = r"""
           }
         }
 
-        let cached = await lookup(url);
+        const refetch = refreshToken?.kind === "refetch";
+        let cached = refetch ? null : await lookup(url);
         signal.throwIfAborted();
         const now = Date.now();
 
@@ -1386,7 +1381,7 @@ IMAGERY_TILE_JAVASCRIPT = r"""
               const timeout = AbortSignal.timeout(fetchTimeoutMs);
               const combined = AbortSignal.any([signal, timeout]);
               const requestedAt = Date.now();
-              const cacheMode = attempt > 0
+              const cacheMode = refetch || attempt > 0
                 ? "reload"
                 : (cached && cached.freshUntil > 0 && cached.freshUntil <= requestedAt ? "no-cache" : "default");
               response = await fetchWithOptionalValidators(
@@ -1401,7 +1396,8 @@ IMAGERY_TILE_JAVASCRIPT = r"""
                 if (!image) {
                   cached = null;
                   storeTile(url, null);
-                  throw new Error("Cached imagery decode failed");
+                  // The server validated its copy, but we need a new body.
+                  continue;
                 }
                 const merged = mergeNotModifiedEntry(url, cached, response, requestedAt);
                 storeTile(url, merged);
