@@ -259,9 +259,9 @@ def build_reception_map_html(payload: dict[str, object] | None, dark: bool = Tru
   </section>
   <div id="basemap-attribution" aria-label="Active basemap attribution"></div>
   <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
-  <script>__RECEPTION_CUBES__</script>
   <script type="module">
     import * as maplibregl from __MAPLIBRE_JS_URI__;
+__RECEPTION_CUBES__
     window.maplibregl = maplibregl;
     maplibregl.setWorkerUrl(__MAPLIBRE_WORKER_URI__);
     const receptionData = __RECEPTION_DATA__;
@@ -577,10 +577,9 @@ __BASEMAP_RUNTIME__
       legendMin.textContent = `${formatValue(range.minimum)}${unit ? ` ${unit}` : ""}`;
       legendMax.textContent = `${formatValue(range.maximum)}${unit ? ` ${unit}` : ""}`;
       const mode = range.autoRange ? "Automatic range" : "Manual range";
-      const isVolume = displayMode === "3d" && volumeData;
-      const count = isVolume ? volumeData.cubes.length : featureCollection.features.length;
-      const geometry = isVolume ? "cubes" : "cells";
-      legendDetail.textContent = `${count.toLocaleString()} observed ${formatValue(configuredCellSizeMeters())} m ${geometry} · ${mode}`;
+      legendDetail.textContent = displayMode === "3d" && volumeData
+        ? `${volumeData.cubes.length.toLocaleString()} observed ${formatValue(configuredCellSizeMeters())} m cubes · ${mode}`
+        : `${featureCollection.features.length.toLocaleString()} observed ${formatValue(configuredCellSizeMeters())} m cells · ${mode}`;
     }
 
     function buildRasterBaseStyle() {
