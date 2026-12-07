@@ -16,8 +16,9 @@ select{max-width:230px}button{cursor:pointer}button:disabled{opacity:.45;cursor:
 :focus-visible{outline:2px solid var(--accent);outline-offset:1px}[hidden]{display:none!important}
 #mapbox{position:relative;overflow:hidden;min-height:200px;background-color:#25343c;color:white;border-radius:4px}
 #tiles,#map{position:absolute;inset:0;width:100%;height:100%}#map{touch-action:none;cursor:crosshair}
+#mapbox.volume-mode #map{visibility:hidden;pointer-events:none}
 #mapbox.grid{background-image:linear-gradient(to right,#697c873e 1px,transparent 1px),linear-gradient(to bottom,#697c873e 1px,transparent 1px)}
-.map-actions{position:absolute;right:7px;top:7px;display:flex;gap:3px}.map-actions button{background:#fff;color:#20323d}
+.map-actions{position:absolute;right:7px;top:7px;display:flex;gap:3px;z-index:3}.map-actions button{background:#fff;color:#20323d}
 #scale,#attribution,#maptip,#charttip,#map-message{position:absolute;background:#19252dea;padding:3px 7px;color:#fff;border-radius:3px;pointer-events:none}
 #scale{left:7px;bottom:7px;font-size:11px;text-align:center;border-bottom:2px solid white;white-space:nowrap}
 #attribution{right:1px;bottom:1px;font-size:10px;pointer-events:auto}#attribution a{color:#c4e7ff}
@@ -51,7 +52,7 @@ select{max-width:230px}button{cursor:pointer}button:disabled{opacity:.45;cursor:
 <label id="min-control" hidden>Min <input id="range-min" type="number" step="any"></label>
 <label id="max-control" hidden>Max <input id="range-max" type="number" step="any"></label>
 <span id="range-error" role="status" hidden>Enter a minimum below the maximum.</span>
-<span id="carried-key" hidden>Dimmed cells were last measured earlier</span><span id="coverage"></span></div>
+<span id="carried-key" hidden>Dimmed cells were last measured earlier</span><span id="volume-status" role="status"></span><span id="coverage"></span></div>
 <div class="transport"><button id="play">Play</button><button id="prev" aria-label="Previous observation">◀</button>
 <input id="scrub" type="range" min="0" max="0" step="1" value="0" aria-labelledby="frame-label">
 <button id="next" aria-label="Next observation">▶</button><select id="date" aria-label="Jump to date"></select></div>
@@ -61,8 +62,10 @@ select{max-width:230px}button{cursor:pointer}button:disabled{opacity:.45;cursor:
 <div id="series" class="series"></div><details id="audit" hidden><summary id="audit-title"></summary><span id="audit-dates"></span></details></section>
 </main>
 <script>__MODEL__</script>
+<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
 <script>
 "use strict";
+__RECEPTION_CUBES__
 const dataset = __HISTORY__;
 const model = new ReceptionHistoryModel(dataset);
 const $ = id => document.getElementById(id);
@@ -83,6 +86,13 @@ let followingSite = true;
 let syncTiles = () => {}, setTiles = () => {}, applyImageryOpacity = () => {};
 let requestedImageryOpacity = dataset.imagery_opacity ?? 1;
 let tileState = () => null;
+let volumeRequested = false, volumeActive = false, volumeSource = "gps";
+let volumeBridge = null, requestId = 0, pendingVolume = null, currentVolume = null;
+let changeVolumeMap = () => null, paintVolume = () => {}, volumeMapState = () => null;
+let resizeVolumeMap = () => {}, fitVolumeMap = () => {}, zoomVolumeMap = () => {};
+const volumeCache = new Map();
+const cubeFrames = new WeakMap();
+const heightSourceLabels = {gps: "GPS altitude", altitude: "Altitude (m)"};
 
 function setOptions(element, values, allLabel = null) {
     const previous = element.value;
@@ -132,6 +142,7 @@ function rebuild() {
     let index = oldPeriod ? dates.findIndex(d => d.startsWith(oldPeriod) || oldPeriod.startsWith(d)) : -1;
     if (index < 0 && oldPeriod) index = dates.findLastIndex(d => d <= oldPeriod);
     showPosition(index < 0 ? dates.length - 1 : index);
+    refreshVolumeRequest();
 }
 function rebuildTrend() {
     series = prepared.series(selectedCell());
@@ -156,7 +167,7 @@ function showPosition(value) {
     const dates = prepared.periods, last = dates.length - 1;
     position = Math.max(0, Math.min(last, Math.round(value * framesPerStep) / framesPerStep));
     const left = Math.floor(position), right = Math.ceil(position);
-    const fraction = position - left, nearest = Math.round(position);
+    const fraction = position - left;
     const label = dates.length === 0 ? "No matching observations" : left === right ? dates[left]
         : dates[left] + " → " + dates[right] + " · " + Math.round(fraction * 100) + "% blend";
     $("frame-label").textContent = label;
@@ -165,12 +176,109 @@ function showPosition(value) {
     $("prev").disabled = position <= 0;
     $("next").disabled = position >= last;
     $("date").value = left === right && dates.length ? dates[left] : "";
-    const coverage = quantity(dates.length ? prepared.frameAt(nearest).size : 0,"cell") + " · "
-        + quantity(prepared.recordingCounts[nearest] ?? 0,"recording");
-    $("coverage").textContent = (left === right ? "" : dates[nearest] + " · ") + coverage;
-    $("map-message").hidden = Boolean(dates.length && (prepared.frameAt(left).size || prepared.frameAt(right).size));
-    $("map-message").textContent = "No paired readings in this period";
     drawMap(); drawChart(); updateHover();
+}
+function dispatchVolumeRequest() {
+    if (!volumeBridge || !pendingVolume || pendingVolume.sent) return;
+    pendingVolume.sent = true;
+    volumeBridge.requestVolume(window.sloppyReceptionRenderGeneration, JSON.stringify(pendingVolume.params));
+}
+function cancelVolumeRequest() {
+    if (!pendingVolume) return;
+    pendingVolume = null;
+    volumeBridge?.requestVolume(window.sloppyReceptionRenderGeneration, JSON.stringify({requestId: ++requestId}));
+}
+function showVolumeMap(active) {
+    if (active === volumeActive) return true;
+    const changed = changeVolumeMap(active);
+    if (changed !== true) return changed;
+    volumeActive = active;
+    $("mapbox").classList.toggle("volume-mode", active);
+    $("scale").hidden = active;
+    $("maptip").hidden = true;
+    hover = drag = null;
+    viewportChanged = true;
+    return true;
+}
+function volumeFailed(message) {
+    if (!volumeRequested) return;
+    message = String(message || "The 3D display is unavailable.");
+    volumeRequested = false;
+    cancelVolumeRequest();
+    showVolumeMap(false);
+    $("volume-status").textContent = message;
+    drawMap();
+    volumeBridge?.volumeFailed(window.sloppyReceptionRenderGeneration, message);
+}
+function renderPreparedVolume() {
+    if (!volumeRequested || !currentVolume) return;
+    const active = showVolumeMap(true);
+    if (active === null) return;
+    if (!active) {
+        volumeFailed("3D display is unavailable. The 2D map is ready.");
+        return;
+    }
+    $("volume-status").textContent = "";
+    drawMap();
+}
+function prepareVolume(key, logs) {
+    if (currentVolume?.key !== key || currentVolume.ground !== prepared) {
+        currentVolume = {key, ground: prepared, ...model.prepareVolume(selection, prepared, logs)};
+    }
+    renderPreparedVolume();
+}
+function refreshVolumeRequest() {
+    if (!volumeRequested || !prepared) return;
+    const ids = prepared.periodGroups.flatMap(group => group.map(record => record.id)).filter(Number.isInteger);
+    const {channel, cellSize} = selection;
+    const key = JSON.stringify([volumeSource, cellSize, channel, ids]);
+    if (pendingVolume?.key === key) return;
+    const cached = volumeCache.get(key);
+    if (cached || !ids.length) {
+        cancelVolumeRequest();
+        prepareVolume(key, cached ?? []);
+        return;
+    }
+    cancelVolumeRequest();
+    currentVolume = null;
+    showVolumeMap(false);
+    $("volume-status").textContent = "Preparing 3D heatmap…";
+    pendingVolume = {key, params: {requestId: ++requestId, source: volumeSource, cellSize, channel, ids}, sent: false};
+    dispatchVolumeRequest();
+    drawMap();
+}
+function setDisplayMode(mode, source = volumeSource) {
+    if (mode === "3d") {
+        volumeRequested = true;
+        volumeSource = Object.hasOwn(heightSourceLabels, source) ? source : "gps";
+        refreshVolumeRequest();
+    } else if (volumeRequested || volumeActive) {
+        volumeRequested = false;
+        cancelVolumeRequest();
+        showVolumeMap(false);
+        $("volume-status").textContent = "";
+        drawMap();
+    }
+    return true;
+}
+function setVolumeData(payload) {
+    if (!pendingVolume || payload.requestId !== pendingVolume.params.requestId) return false;
+    const {key, params} = pendingVolume;
+    pendingVolume = null;
+    if (payload.error) {
+        volumeFailed(payload.error);
+        return false;
+    }
+    if (payload.source !== params.source || !Array.isArray(payload.logs)) {
+        volumeFailed("The 3D heatmap could not be loaded.");
+        return false;
+    }
+    if (!payload.counts?.read_error && !payload.counts?.changed_since_index) {
+        if (volumeCache.size === 2) volumeCache.delete(volumeCache.keys().next().value);
+        volumeCache.set(key, payload.logs);
+    }
+    prepareVolume(key, payload.logs);
+    return true;
 }
 function stopPlayback() {
     if (playback !== null) cancelAnimationFrame(playback);
@@ -256,9 +364,69 @@ function frameOverlay(index, width, height) {
     overlays.set(index,surface);
     return surface;
 }
+function volumeEndpoint(index) {
+    const frame = currentVolume.frameAt(index);
+    if (!cubeFrames.has(frame)) {
+        const newCubes = [], carriedCubes = [];
+        for (const cell of frame.values()) {
+            const cubes = cell.carried ? carriedCubes : newCubes;
+            cubes.push([cell.x, cell.y, cell.z, cell.value, cell.samples, cell.logs, cell.lastSeen]);
+        }
+        cubeFrames.set(frame, [newCubes, carriedCubes]);
+    }
+    return cubeFrames.get(frame);
+}
+function describeCube([x, y, z, value, samples, recordings, lastSeen]) {
+    const height = z * selection.cellSize;
+    return [offsetText({x,y}) + " · " + format(height) + " to " + format(height + selection.cellSize) + " m",
+        format(value) + (prepared.unit ? " " + prepared.unit : "")
+            + " · " + quantity(samples, "sample") + " · " + quantity(recordings, "recording"),
+        "Last measured " + lastSeen].join("\n");
+}
+function pinVolumeCell([x, y]) {
+    stopPlayback();
+    pin = {x: x * selection.cellSize, y: y * selection.cellSize};
+    rebuildTrend();
+    drawChart();
+}
+function drawVolume() {
+    const left = Math.floor(position), right = Math.ceil(position), fraction = position - left;
+    const coverage = currentVolume.coverageAt(Math.round(position));
+    const figures = source => {
+        const result = coverage[source];
+        return heightSourceLabels[source] + " " + format(result.recordings) + "/" + quantity(coverage.eligibleRecordings,"recording")
+            + ", " + format(result.readings) + "/" + quantity(coverage.eligibleReadings,"reading");
+    };
+    const scope = prepared.periods[Math.round(position)];
+    $("coverage").textContent = (left !== right && scope ? scope + " · " : "")
+        + figures("gps") + " · " + figures("altitude");
+    const layers = [];
+    const addEndpoint = (index, weight) => {
+        const [newCubes, carriedCubes] = volumeEndpoint(index);
+        if (newCubes.length) layers.push({cubes: newCubes, opacity: weight * opacity});
+        if (carriedCubes.length) layers.push({cubes: carriedCubes, opacity: weight * opacity * .48});
+    };
+    if (prepared.periods.length) {
+        addEndpoint(left, 1 - fraction);
+        if (fraction) addEndpoint(right, fraction);
+    }
+    $("map-message").hidden = layers.length > 0;
+    $("map-message").textContent = "No paired readings with " + heightSourceLabels[volumeSource] + " in this period";
+    paintVolume({
+        origin: [dataset.center[1], dataset.center[0]], cellSize: selection.cellSize, offset: -.5,
+        layers, color: cellColor, colorKey: colorRange.join(",") + "," + prepared.loss,
+        offline: basemapChoice === "offline", sourceLabel: heightSourceLabels[volumeSource],
+        describe: describeCube, onPick: pinVolumeCell, onError: volumeFailed,
+    });
+}
 function drawMap() {
+    if (!prepared) return;
+    if (volumeActive) {
+        if (currentVolume?.ground === prepared) drawVolume();
+        return;
+    }
     const {ctx,width,height} = sizeCanvas(mapCanvas);
-    if (!prepared || !width || !height) return;
+    if (!width || !height) return;
     if (viewportChanged) {
         overlays.clear();
         const ox = width / 2 - centerX * scale, oy = height / 2 + centerY * scale;
@@ -272,6 +440,12 @@ function drawMap() {
         viewportChanged = false;
     }
     const left = Math.floor(position), right = Math.ceil(position), fraction = position - left;
+    const nearest = Math.round(position), dates = prepared.periods;
+    const coverage = quantity(dates.length ? prepared.frameAt(nearest).size : 0,"cell") + " · "
+        + quantity(prepared.recordingCounts[nearest] ?? 0,"recording");
+    $("coverage").textContent = (left === right ? "" : dates[nearest] + " · ") + coverage;
+    $("map-message").hidden = Boolean(dates.length && (prepared.frameAt(left).size || prepared.frameAt(right).size));
+    $("map-message").textContent = "No paired readings in this period";
     if (prepared.periods.length) {
         ctx.globalAlpha = opacity * (1 - fraction);
         ctx.drawImage(frameOverlay(left,width,height),0,0,width,height);
@@ -295,16 +469,22 @@ function drawMap() {
         }
     }
 }
-function fitSite() {
-    followingSite = true;
-    if (!mapCanvas.clientWidth || !mapCanvas.clientHeight) return;
+function siteViewport() {
     const [xmin,xmax,ymin,ymax] = dataset.siteBounds ?? [0,0,0,0];
-    centerX = (xmin+xmax)/2; centerY = (ymin+ymax)/2;
-    scale = Math.min(mapCanvas.clientWidth / Math.max(60,(xmax-xmin+5)*1.16),
-        mapCanvas.clientHeight / Math.max(60,(ymax-ymin+5)*1.16));
+    return {x:(xmin+xmax)/2, y:(ymin+ymax)/2,
+        scale:Math.min(mapCanvas.clientWidth / Math.max(60,(xmax-xmin+5)*1.16),
+            mapCanvas.clientHeight / Math.max(60,(ymax-ymin+5)*1.16))};
+}
+function fitSite() {
+    if (!mapCanvas.clientWidth || !mapCanvas.clientHeight) return;
+    const fitted = siteViewport();
+    if (volumeActive) { fitVolumeMap(fitted); return; }
+    followingSite = true;
+    centerX = fitted.x; centerY = fitted.y; scale = fitted.scale;
     viewportChanged = true; drawMap();
 }
 function zoom(factor, x = mapCanvas.clientWidth/2, y = mapCanvas.clientHeight/2) {
+    if (volumeActive) { zoomVolumeMap(factor); return; }
     followingSite = false;
     const next = Math.min(16,Math.max(.005,scale*factor));
     centerX += (x-mapCanvas.clientWidth/2) * (1/scale-1/next);
@@ -334,6 +514,7 @@ function tip(box, event, message) {
 }
 function endpointCell(key, i) { return prepared.periods.length ? prepared.frameAt(i).get(key) : undefined; }
 function updateHover() {
+    if (volumeActive) return;
     const tipBox = $("maptip");
     if (!hover || drag) { tipBox.hidden = true; return; }
     const cell = cellAt(hover), key = cell.x + "," + cell.y;
@@ -494,7 +675,8 @@ function bindControls() {
     new ResizeObserver(refreshViewport).observe($("mapbox"));
 }
 function refreshViewport() {
-    if (followingSite) fitSite();
+    if (volumeActive) resizeVolumeMap();
+    else if (followingSite) fitSite();
     else { viewportChanged = true; drawMap(); }
     drawChart();
 }
@@ -502,20 +684,32 @@ function getState() {
     return {state:"ready",ready:true,position,periods:prepared.periods,range:colorRange,
         cellCount:prepared.periods.length ? prepared.frameAt(Math.round(position)).size : 0,
         pin:selectedCell(), camera:{x:centerX,y:centerY,scale}, playing:playback !== null,
-        basemap:basemapChoice,tiles:tileState()};
+        basemap:basemapChoice,tiles:tileState(),displayMode: volumeActive ? "3d" : "2d",
+        volumeLoading: Boolean(pendingVolume), volume: volumeActive ? volumeMapState() : null,
+        volumeCoverage: volumeActive ? currentVolume.coverageAt(Math.round(position)) : null};
 }
 let basemapChoice = dataset.basemap || "osm";
 window.sloppyReceptionMap = {
-    getState, fit: fitSite,
+    getState, fit: fitSite, setDisplayMode, setVolumeData,
     refresh() { refreshViewport(); return true; },
     setOpacity(value) { opacity=Math.min(1,Math.max(0,value)); drawMap(); return true; },
-    setBasemap(value) { basemapChoice=value; setTiles(value); return true; },
+    setBasemap(value) {
+        basemapChoice=value;
+        if (setTiles(value) === false && volumeActive) volumeFailed("The 3D basemap could not be opened.");
+        return true;
+    },
     setImageryOpacity(value) {
         requestedImageryOpacity = Math.min(1,Math.max(0,Number(value)));
         applyImageryOpacity(requestedImageryOpacity);
         return true;
     }
 };
+if (typeof QWebChannel === "function" && window.qt?.webChannelTransport) {
+    new QWebChannel(window.qt.webChannelTransport, channel => {
+        volumeBridge = channel.objects.receptionBridge;
+        dispatchVolumeRequest();
+    });
+}
 try {
     setOptions($("aircraft"),model.aircraft,"All aircraft");
     bindControls(); rebuild(); fitSite();
@@ -530,51 +724,119 @@ import * as maplibregl from __MAP_MODULE__;
 const basemapConfig = __BASEMAP_CONFIG__;
 const basemapAttributionElement = $("attribution");
 maplibregl.setWorkerUrl(__MAP_WORKER__);
-let map = null;
+let map = null, mapOffline = false, mapStyleReady = false;
+let volumeLayer = null, volumeCamera = null;
 __BASEMAP_RUNTIME__
-function syncCamera() {
-    if (!map || basemapChoice === "offline") return;
+function projectCamera({x,y,scale: metersToPixels}) {
     const [lat,lon] = dataset.center, rad = Math.PI/180, radius = 6371008.8;
     const cosine = Math.max(1e-9,Math.cos(lat*rad));
-    const zoom = Math.log2(scale*2*Math.PI*radius*cosine/512);
+    return {center:[lon+x/(rad*radius*cosine),lat+y/(rad*radius)],
+        zoom:Math.log2(metersToPixels*2*Math.PI*radius*cosine/512)};
+}
+function syncCamera(threeD = volumeActive) {
+    if (!map || mapOffline || threeD) return;
     map.resize();
-    map.jumpTo({center:[lon+centerX/(rad*radius*cosine),lat+centerY/(rad*radius)],zoom});
+    map.jumpTo({...projectCamera({x:centerX,y:centerY,scale}),bearing:0,pitch:0});
+}
+function currentMapCamera() {
+    return map && {center:map.getCenter().toArray(),zoom:map.getZoom(),bearing:map.getBearing(),pitch:map.getPitch()};
+}
+function dropMap() {
+    volumeLayer?.clear();
+    volumeLayer = null;
+    map?.remove();
+    map = null;
+    mapStyleReady = false;
+    window.__sloppyReceptionDebugMap = null;
+}
+function setMapInteraction(threeD) {
+    for (const handler of [map.boxZoom,map.scrollZoom,map.dragRotate,map.dragPan,map.keyboard,
+        map.doubleClickZoom,map.touchZoomRotate,map.touchPitch]) {
+        if (threeD) handler?.enable();
+        else handler?.disable();
+    }
+    map.getCanvas().tabIndex = threeD ? 0 : -1;
 }
 syncTiles = syncCamera;
 applyImageryOpacity = setImageryOpacity;
 applyImageryOpacity(requestedImageryOpacity);
 tileState = basemapDebugState;
-function applyTiles(value) {
+function applyTiles(value, threeD = volumeActive) {
     const offline = value === "offline";
-    $("tiles").hidden = offline;
+    $("tiles").hidden = offline && !threeD;
     $("attribution").hidden = offline;
-    $("mapbox").classList.toggle("grid",offline);
-    if (offline) {
-        if (typeof cancelImageryRevalidations === "function") cancelImageryRevalidations();
-        if (map) { map.remove(); map = null; window.__sloppyReceptionDebugMap = null; }
-        return;
+    $("mapbox").classList.toggle("grid",offline && !threeD);
+    if (offline && typeof cancelImageryRevalidations === "function") cancelImageryRevalidations();
+    if (map && (mapOffline !== offline || (offline && !threeD))) {
+        if (threeD) volumeCamera = currentMapCamera();
+        dropMap();
     }
+    if (offline && !threeD) return true;
+    const newMap = !map;
     if (!map) {
-        activeBasemap = value;
+        if (!offline) activeBasemap = value;
         try {
-            map = new maplibregl.Map({
-                container:"tiles",interactive:false,attributionControl:false,
-                minZoom:0,maxZoom:24,style:{version:8,sources:basemapConfig.sources,layers:basemapRasterLayers()},
+            const created = new maplibregl.Map({
+                container:"tiles",interactive:true,attributionControl:false,minZoom:0,maxZoom:24,
+                style:{version:8,sources:offline ? {} : basemapConfig.sources,layers:offline ? [] : basemapRasterLayers()},
                 center:[dataset.center[1],dataset.center[0]],zoom:15
             });
-            window.__sloppyReceptionDebugMap = map;
-            map.on("style.load",reapplyBasemapState);
-            map.on("moveend",updateBasemapAttribution);
-            map.on("error",handleBasemapError);
+            map = window.__sloppyReceptionDebugMap = created;
+            mapOffline = offline;
+            mapStyleReady = created.isStyleLoaded();
+            created.on("style.load", () => {
+                if (map !== created) return;
+                mapStyleReady = true;
+                if (!offline) reapplyBasemapState();
+                if (volumeActive) drawMap();
+            });
+            if (!offline) {
+                created.on("moveend",updateBasemapAttribution);
+                created.on("error",handleBasemapError);
+            }
         } catch (error) {
             $("mapbox").classList.add("grid"); $("attribution").textContent="Basemap unavailable";
-            return;
+            return !threeD;
         }
     }
-    setBasemap(value); syncCamera();
+    setMapInteraction(threeD);
+    if (!offline) setBasemap(value);
+    if (threeD) {
+        map.resize();
+        if (newMap || !volumeActive) {
+            map.jumpTo(volumeCamera ?? {...projectCamera({x:centerX,y:centerY,scale}),bearing:-25,pitch:52});
+        }
+    } else {
+        syncCamera(false);
+    }
+    return true;
 }
 installImageryTileLoader();
 setTiles = applyTiles;
+changeVolumeMap = active => {
+    if (!active) {
+        volumeCamera = currentMapCamera() ?? volumeCamera;
+        volumeLayer?.clear();
+    }
+    if (applyTiles(basemapChoice,active)) return true;
+    applyTiles(basemapChoice,false);
+    return false;
+};
+paintVolume = options => {
+    if (!map || !mapStyleReady) return;
+    try {
+        volumeLayer ??= new window.ReceptionCubeLayer(map,maplibregl);
+        volumeLayer.setFrame(options);
+    } catch (error) {
+        volumeFailed("The 3D overlay is unavailable. The 2D map is ready.");
+        console.error(error);
+    }
+};
+volumeMapState = () => ({camera:currentMapCamera(), ...volumeLayer?.getState?.()});
+resizeVolumeMap = () => map?.resize();
+fitVolumeMap = fitted => map?.jumpTo(projectCamera(fitted));
+zoomVolumeMap = factor => { if (map) map.zoomTo(map.getZoom() + Math.log2(factor)); };
 applyTiles(basemapChoice);
+renderPreparedVolume();
 </script>
 </body></html>

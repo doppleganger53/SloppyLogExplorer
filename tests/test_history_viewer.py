@@ -1,5 +1,7 @@
 """Exercise the local history document in the same Chromium engine as the HeatMap."""
 
+import json
+from math import isclose
 import os
 from pathlib import Path
 import subprocess
@@ -18,8 +20,9 @@ def test_history_viewer(tmp_path: Path) -> None:
 
 def run_viewer(tmp_path: Path) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtCore import QObject, QPoint, Qt, pyqtSlot
     from PyQt6.QtTest import QTest
+    from PyQt6.QtWebChannel import QWebChannel
     from PyQt6.QtWidgets import QApplication
     from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
     from PyQt6.QtWebEngineWidgets import QWebEngineView
@@ -33,6 +36,22 @@ def run_viewer(tmp_path: Path) -> None:
     view.setPage(page)
     view.resize(900, 560)
     view.show()
+    requests = []
+    failures = []
+
+    class Bridge(QObject):
+        @pyqtSlot(int, str)
+        def requestVolume(self, generation, request):
+            requests.append((generation, json.loads(request)))
+
+        @pyqtSlot(int, str)
+        def volumeFailed(self, generation, message):
+            failures.append((generation, message))
+
+    bridge = Bridge(page)
+    web_channel = QWebChannel(page)
+    web_channel.registerObject("receptionBridge", bridge)
+    page.setWebChannel(web_channel)
     check_fit_site(view, tmp_path)
     channel = "VFR 2.4G(%)"
     comparison = "VFR 900M(%)"
@@ -43,9 +62,9 @@ def run_viewer(tmp_path: Path) -> None:
         ("2024-09-01", 1, "B", 80),
     ]:
         grid = {channel: [[x, 0, value, 12]], comparison: [[x, 0, 52, 2]]}
-        logs.append({"date": date, "model": model, "grids": {"5": grid, "2": grid}})
+        logs.append({"id": len(logs), "date": date, "model": model, "grids": {"5": grid, "2": grid}})
     comparison_only = {comparison: [[1, 0, 62, 2]]}
-    logs.append({"date": "2025-05-01", "model": "B", "grids": {"5": comparison_only, "2": comparison_only}})
+    logs.append({"id": 3, "date": "2025-05-01", "model": "B", "grids": {"5": comparison_only, "2": comparison_only}})
     from sloppy_log_explorer.map_basemaps import build_basemap_config
     config = build_basemap_config()
     # Supply all three tile providers locally for the MapLibre control checks.
@@ -54,6 +73,7 @@ def run_viewer(tmp_path: Path) -> None:
         source["tiles"] = [png]
     with patch("sloppy_log_explorer.reception_history_renderer.build_basemap_config", return_value=config):
         html = build_reception_history_html({"logs": logs, "center": [39, -75], "basemap": "offline"})
+    html = html.replace("<head>", "<head><script>window.sloppyReceptionRenderGeneration = 77;</script>", 1)
     assert aircraft not in html
     open_document(view, tmp_path / "view.html", html)
 
@@ -62,6 +82,7 @@ def run_viewer(tmp_path: Path) -> None:
 
     check_basemaps(js, _run_event_loop, app.platformName() != "offscreen")
     if app.platformName() != "offscreen":
+        check_volume_round_trip(js, _run_event_loop, requests, failures, native=True)
         return
     assert js("document.getElementById('aircraft').options[1].text") == aircraft
     assert js("selection.channel") == channel
@@ -150,6 +171,89 @@ def run_viewer(tmp_path: Path) -> None:
     assert js("prepared.chartPeriods.length") == 2
     assert js("prepared.frameAt(0).has('0,0')") is False
     assert js("$('frame-label').textContent") == "2024-09-01"
+    check_volume_round_trip(js, _run_event_loop, requests, failures, native=False)
+
+
+def check_volume_round_trip(js, run_event_loop, requests, failures, native):
+    def wait_for(observe):
+        for _ in range(70):
+            if result := observe():
+                return result
+            run_event_loop(30)
+        raise AssertionError((js("getState()"), requests, failures))
+
+    def send(data):
+        return js(f"sloppyReceptionMap.setVolumeData({json.dumps(data)})")
+
+    if not native:
+        # The offscreen CI plugin cannot guarantee a GL context. Exercise the
+        # same DOM and WebChannel with a recording draw callback.
+        js("""changeVolumeMap = () => true; paintVolume = options => window.drawnVolume = options;""")
+    js("$('aircraft').value=''; $('aircraft').onchange();"
+       "pin={x:0,y:0}; rebuildTrend(); showPosition(.10); zoom(1.5);")
+    original = js("getState()")
+    assert original["displayMode"] == "2d" and original["pin"] == {"x": 0, "y": 0}
+    js("sloppyReceptionMap.setDisplayMode('3d','gps'); showPosition(.37)")
+    generation, request = wait_for(lambda: requests and requests[-1])
+    assert generation == 77 and request == {
+        "requestId": request["requestId"], "source": "gps", "cellSize": 5,
+        "channel": "VFR 2.4G(%)", "ids": [0, 1, 2],
+    }
+    assert js("getState().displayMode === '2d' && getState().volumeLoading")
+    assert send({"requestId": request["requestId"] + 1, "source": "gps", "logs": []}) is False
+    logs = [
+        {"id": id_, "cubes": [[0, 0, z, value, 12]], "coverage": {
+            "gps": {"recordings": 1, "readings": 12}, "altitude": {"recordings": 0, "readings": 0},
+        }}
+        for id_, z, value in [(0, 2, 40), (1, 6, 100)]
+    ]
+    assert send({"requestId": request["requestId"], "source": "gps", "logs": logs})
+    active = wait_for(lambda: js("getState().displayMode === '3d' && getState()"))
+    assert active["position"] == .37 and active["range"] == original["range"]
+    assert active["volumeCoverage"]["gps"] == {"recordings": 1, "readings": 12}
+    if native:
+        volume = wait_for(lambda: js("getState().volume?.ready && getState().volume"))
+        assert volume["cubeCount"] == 2 and volume["highest"] == 35
+        assert js("""document.querySelector('[data-height-source="GPS altitude"]').textContent
+            .includes("Height above surface (m, assumed)")""")
+        assert js("window.__sloppyReceptionDebugMap.dragRotate.isEnabled()")
+        js("window.__sloppyReceptionDebugMap.jumpTo({bearing:38,pitch:43})")
+        camera = js("getState().volume.camera")
+        assert isclose(camera["bearing"], 38) and isclose(camera["pitch"], 43), camera
+        assert js("Object.keys(window.__sloppyReceptionDebugMap.getStyle().sources).length") == 0
+        js("sloppyReceptionMap.setBasemap('imagery'); sloppyReceptionMap.setImageryOpacity(.41)")
+        wait_for(lambda: js("getState().volume?.ready && Boolean(window.__sloppyReceptionDebugMap.getLayer('usgs-naip-raster-base'))"))
+        assert js("window.__sloppyReceptionDebugMap.getPaintProperty('usgs-naip-raster-base','raster-opacity')") == .41
+        js("sloppyReceptionMap.setBasemap('offline')")
+        wait_for(lambda: js("getState().volume?.ready"))
+        assert js("Object.keys(window.__sloppyReceptionDebugMap.getStyle().sources).length") == 0
+        assert isclose(js("getState().volume.camera.bearing"), camera["bearing"])
+    else:
+        assert js("drawnVolume.layers.map(layer => layer.cubes[0].slice(0,4))") == [
+            [0, 0, 2, 40], [0, 0, 6, 100],
+        ]
+        assert js("drawnVolume.layers.map(layer => layer.opacity.toFixed(3))") == ["0.454", "0.266"]
+    js("showPosition(2)")
+    assert js("!$('map-message').hidden && $('map-message').textContent.includes('GPS altitude')")
+    assert js("getState().volumeCoverage.gps.recordings") == 0
+    js("showPosition(.71); sloppyReceptionMap.setDisplayMode('2d')")
+    actual = js("getState()")
+    assert actual["displayMode"] == "2d"
+    assert actual["position"] == .71 and actual["camera"] == original["camera"]
+    assert actual["pin"] == original["pin"] and actual["range"] == original["range"]
+    before = len(requests)
+    js("$('play').click(); sloppyReceptionMap.setDisplayMode('3d','gps')")
+    wait_for(lambda: js("getState().displayMode === '3d' && getState().position > .71"))
+    if native:
+        restored = js("getState().volume.camera")
+        assert isclose(restored["bearing"], camera["bearing"])
+        assert isclose(restored["pitch"], camera["pitch"])
+    previous = js("getState().position")
+    js("sloppyReceptionMap.setDisplayMode('2d')")
+    assert js("getState().playing")
+    wait_for(lambda: js(f"getState().position > {previous}"))
+    js("$('play').click()")
+    assert len(requests) == before and not failures
 
 
 def open_document(view, path: Path, html: str) -> None:

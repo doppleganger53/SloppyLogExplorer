@@ -49,12 +49,12 @@ var ReceptionHistoryModel = (() => {
     return bands.length ? bands.join(" + ") : "Unspecified";
   }
 
-  function periodChanges(records, size, channel) {
+  function periodChanges(records, readings) {
     const cells = new Map();
     for (const record of records) {
-      for (const [x, y, value, samples] of record.grids[size][channel] || []) {
-        const key = x + "," + y;
-        if (!cells.has(key)) cells.set(key, {x, y, values: [], samples: 0});
+      for (const [x, y, value, samples, z] of readings(record)) {
+        const key = z === undefined ? x + "," + y : x + "," + y + "," + z;
+        if (!cells.has(key)) cells.set(key, {x, y, z, values: [], samples: 0});
         const cell = cells.get(key);
         cell.values.push(value);
         cell.samples += samples;
@@ -63,25 +63,25 @@ var ReceptionHistoryModel = (() => {
     }
     for (const [key, cell] of cells) {
       cells.set(key, {
-        x: cell.x, y: cell.y, value: quantile(cell.values.sort((a, b) => a - b), 0.5),
+        x: cell.x, y: cell.y, z: cell.z, value: quantile(cell.values.sort((a, b) => a - b), 0.5),
         logs: cell.values.length, samples: cell.samples, lastSeen: cell.lastSeen, carried: false,
       });
     }
     return cells;
   }
 
-  function historyChanges(state, records, size, channel, halfLife) {
+  function historyChanges(state, records, readings, halfLife) {
     const changes = new Map();
     for (const record of records) {
-      for (const [x, y, value, samples] of record.grids[size][channel] || []) {
-        const key = x + "," + y;
+      for (const [x, y, value, samples, z] of readings(record)) {
+        const key = z === undefined ? x + "," + y : x + "," + y + "," + z;
         const old = state.get(key);
         // Weights are relative to the last visit, which keeps isolated cells stable
         // even if the next observation comes years later or the user rewinds.
         const priorWeight = old ? old.weight * 2 ** ((old.day - record.day) / halfLife) : 0;
         const weight = priorWeight + 1;
         const cell = {
-          x, y, value: ((old ? old.value : 0) * priorWeight + value) / weight,
+          x, y, z, value: ((old ? old.value : 0) * priorWeight + value) / weight,
           weight, day: record.day, lastSeen: record.date, carried: false,
           logs: (old ? old.logs : 0) + 1, samples: (old ? old.samples : 0) + samples,
         };
@@ -96,16 +96,67 @@ var ReceptionHistoryModel = (() => {
     const updates = [];
     const field = [];
     const throughDate = new Map();
+    const readings = record => record.grids[size][channel] || [];
     for (const records of groups) {
       const updated = history
-        ? historyChanges(throughDate, records, size, channel, halfLife)
-        : periodChanges(records, size, channel);
+        ? historyChanges(throughDate, records, readings, halfLife)
+        : periodChanges(records, readings);
       updates.push(updated);
       const grid = history ? throughDate : updated;
       const values = Array.from(grid.values(), cell => cell.value).sort((a, b) => a - b);
       field.push(quantile(values, loss ? 0.9 : 0.1));
     }
     return {name: channel, updates, field};
+  }
+
+  function frameLookup(changes, history) {
+    if (!history) return index => changes[index] ?? new Map();
+    // Index visits by cell. Reverse scrubbing then costs about as much as going
+    // forward, with just a few assembled endpoint maps held for crossfades.
+    const visits = new Map();
+    changes.forEach((updated, index) => {
+      for (const [key, cell] of updated) {
+        if (!visits.has(key)) visits.set(key, []);
+        visits.get(key).push({index, cell});
+      }
+    });
+    const cached = new Map();
+    return index => {
+      if (!changes[index]) return new Map();
+      if (cached.has(index)) return cached.get(index);
+      const frame = new Map();
+      for (const [key, cellVisits] of visits) {
+        if (cellVisits[0].index > index) break;
+        let low = 0;
+        let high = cellVisits.length;
+        while (low + 1 < high) {
+          const middle = Math.floor((low + high) / 2);
+          if (cellVisits[middle].index <= index) low = middle;
+          else high = middle;
+        }
+        const visit = cellVisits[low];
+        frame.set(key, visit.index === index ? visit.cell : Object.assign({}, visit.cell, {carried: true}));
+      }
+      if (cached.size === 3) cached.delete(cached.keys().next().value);
+      cached.set(index, frame);
+      return frame;
+    };
+  }
+
+  function emptyCoverage() {
+    return {
+      eligibleRecordings: 0, eligibleReadings: 0,
+      gps: {recordings: 0, readings: 0}, altitude: {recordings: 0, readings: 0},
+    };
+  }
+
+  function accumulateCoverage(total, incoming) {
+    total.eligibleRecordings += incoming.eligibleRecordings;
+    total.eligibleReadings += incoming.eligibleReadings;
+    for (const source of ["gps", "altitude"]) {
+      total[source].recordings += incoming[source].recordings;
+      total[source].readings += incoming[source].readings;
+    }
   }
 
   class ReceptionHistoryModel {
@@ -176,56 +227,23 @@ var ReceptionHistoryModel = (() => {
       const selected = charts.find(chart => chart.name === channel);
       const changes = [];
       const periods = [];
+      const periodGroups = [];
       const recordingCounts = [];
       let cumulativeCount = 0;
       groups.forEach((group, index) => {
-        const count = group.filter(rec => rec.names.includes(channel)).length;
+        const selectedRecords = group.filter(rec => rec.names.includes(channel));
+        const count = selectedRecords.length;
         cumulativeCount += count;
         // A comparison channel may have been flown on another day. Keep its
         // trend point, but offer a map only when the selected channel has data.
         const contributing = history ? cumulativeCount : count;
         if (contributing > 0) {
           periods.push(chartPeriods[index]);
+          periodGroups.push(selectedRecords);
           changes.push(selected.updates[index]);
           recordingCounts.push(contributing);
         }
       });
-      // Look up each cell's most recent visit independently. Reverse scrubbing
-      // across a long history then costs about as much as going forward.
-      const visits = new Map();
-      if (history) {
-        changes.forEach((updated, index) => {
-          for (const [key, cell] of updated) {
-            if (!visits.has(key)) visits.set(key, []);
-            visits.get(key).push({index, cell});
-          }
-        });
-      }
-      // Keep just a few endpoint maps for crossfades, rather than a dense copy
-      // of every cell for every day the library has accumulated.
-      const cached = new Map();
-      const frameAt = index => {
-        if (!changes[index]) return new Map();
-        if (!history) return changes[index];
-        if (cached.has(index)) return cached.get(index);
-        const frame = new Map();
-        for (const [key, cellVisits] of visits) {
-          // First visits were inserted in chronological order.
-          if (cellVisits[0].index > index) break;
-          let low = 0;
-          let high = cellVisits.length;
-          while (low + 1 < high) {
-            const middle = Math.floor((low + high) / 2);
-            if (cellVisits[middle].index <= index) low = middle;
-            else high = middle;
-          }
-          const visit = cellVisits[low];
-          frame.set(key, visit.index === index ? visit.cell : Object.assign({}, visit.cell, {carried: true}));
-        }
-        if (cached.size === 3) cached.delete(cached.keys().next().value);
-        cached.set(index, frame);
-        return frame;
-      };
       const series = (pin = null) => charts.map(chart => {
         if (!pin) return {name: chart.name, points: chart.field};
         const key = pin.x + "," + pin.y;
@@ -238,10 +256,48 @@ var ReceptionHistoryModel = (() => {
         return {name: chart.name, points};
       });
       return {
-        periods, chartPeriods, frameAt, recordingCounts, series,
+        periods, chartPeriods, periodGroups, frameAt: frameLookup(changes, history), recordingCounts, series,
         range: info ? this.colorRange(info.family, size) : [0, 1],
         unit: info ? info.unit : "", loss: info ? info.loss : false,
       };
+    }
+
+    prepareVolume(selection, ground, logs) {
+      const {cellSize, channel, history, halfLife} = selection;
+      const byId = new Map(logs.map(log => [log.id, log]));
+      const readings = function* (record) {
+        for (const [x, y, z, value, samples] of byId.get(record.id)?.cubes ?? []) {
+          yield [x, y, value, samples, z];
+        }
+      };
+      const throughDate = new Map();
+      const total = emptyCoverage();
+      const coverages = [];
+      const changes = ground.periodGroups.map(group => {
+        const coverage = emptyCoverage();
+        for (const record of group) {
+          const paired = record.grids[cellSize][channel] ?? [];
+          const incoming = byId.get(record.id)?.coverage;
+          coverage.eligibleRecordings++;
+          coverage.eligibleReadings += paired.reduce((sum, row) => sum + row[3], 0);
+          if (incoming) {
+            for (const source of ["gps", "altitude"]) {
+              coverage[source].recordings += incoming[source].recordings;
+              coverage[source].readings += incoming[source].readings;
+            }
+          }
+        }
+        if (history) {
+          accumulateCoverage(total, coverage);
+          coverages.push(Object.assign({}, total, {
+            gps: Object.assign({}, total.gps), altitude: Object.assign({}, total.altitude),
+          }));
+          return historyChanges(throughDate, group, readings, halfLife);
+        }
+        coverages.push(coverage);
+        return periodChanges(group, readings);
+      });
+      return {frameAt: frameLookup(changes, history), coverageAt: index => coverages[index] ?? emptyCoverage()};
     }
   }
   return ReceptionHistoryModel;
