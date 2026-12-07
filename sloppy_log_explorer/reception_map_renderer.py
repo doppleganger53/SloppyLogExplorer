@@ -64,6 +64,10 @@ def _json_for_script(value: Any) -> str:
     return json.dumps(value, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
 
 
+def _cube_layer_script() -> str:
+    return (Path(__file__).resolve().parent / "assets" / "reception-cubes.js").read_text(encoding="utf-8")
+
+
 def build_reception_map_html(payload: dict[str, object] | None, dark: bool = True) -> str:
     """Build a self-contained reception-map document from a JSON-safe payload.
 
@@ -254,6 +258,8 @@ def build_reception_map_html(payload: dict[str, object] | None, dark: bool = Tru
     <div id="legend-detail" class="legend-detail"></div>
   </section>
   <div id="basemap-attribution" aria-label="Active basemap attribution"></div>
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+  <script>__RECEPTION_CUBES__</script>
   <script type="module">
     import * as maplibregl from __MAPLIBRE_JS_URI__;
     window.maplibregl = maplibregl;
@@ -292,6 +298,15 @@ __BASEMAP_RUNTIME__
     let focusBounds = null;
     let focusFeatures = [];
     let viewportFocus = null;
+    let volumeLayer = null;
+    let volumeData = null;
+    let displayMode = "2d";
+    let groundCamera = null;
+    let volumeCamera = null;
+    let bridge = null;
+    if (window.qt?.webChannelTransport && typeof QWebChannel === "function") {
+      new QWebChannel(window.qt.webChannelTransport, channel => { bridge = channel.objects.receptionBridge; });
+    }
 
     function finiteNumber(value) {
       if (value === null || value === undefined) return null;
@@ -528,6 +543,18 @@ __BASEMAP_RUNTIME__
       return ["interpolate", ["linear"], ["get", "value"], range.minimum, low, midpoint, "#facc15", range.maximum, high];
     }
 
+    function volumeColor(range) {
+      const stops = [[220,38,38], [250,204,21], [22,163,74]];
+      if (range.reverse) stops.reverse();
+      return (value) => {
+        const scaled = clamp(2 * (value - range.minimum) / (range.maximum - range.minimum), 0, 2);
+        const index = Math.min(1, Math.floor(scaled));
+        const rgb = stops[index].map((component, channel) =>
+          Math.round(component + (stops[index + 1][channel] - component) * (scaled - index)));
+        return `rgb(${rgb.join(",")})`;
+      };
+    }
+
     function formatValue(value) {
       if (!Number.isFinite(Number(value))) return "—";
       return Number(value).toLocaleString(undefined, {maximumFractionDigits: 3});
@@ -550,7 +577,10 @@ __BASEMAP_RUNTIME__
       legendMin.textContent = `${formatValue(range.minimum)}${unit ? ` ${unit}` : ""}`;
       legendMax.textContent = `${formatValue(range.maximum)}${unit ? ` ${unit}` : ""}`;
       const mode = range.autoRange ? "Automatic range" : "Manual range";
-      legendDetail.textContent = `${featureCollection.features.length.toLocaleString()} observed ${formatValue(configuredCellSizeMeters())} m cells · ${mode}`;
+      const isVolume = displayMode === "3d" && volumeData;
+      const count = isVolume ? volumeData.cubes.length : featureCollection.features.length;
+      const geometry = isVolume ? "cubes" : "cells";
+      legendDetail.textContent = `${count.toLocaleString()} observed ${formatValue(configuredCellSizeMeters())} m ${geometry} · ${mode}`;
     }
 
     function buildRasterBaseStyle() {
@@ -732,6 +762,92 @@ __BASEMAP_RUNTIME__
       statusElement.hidden = !message;
     }
 
+    function captureCamera() {
+      return {center: map.getCenter().toArray(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing()};
+    }
+
+    function setGroundVisible(visible) {
+      for (const id of ["reception-cells-fill", "reception-cells-outline"]) {
+        if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", visible ? "visible" : "none");
+      }
+    }
+
+    function fitDisplayedBounds() {
+      if (displayMode !== "3d") return fitReceptionBounds();
+      const {pitch, bearing} = captureCamera();
+      const fitted = fitReceptionBounds();
+      if (fitted) map.jumpTo({pitch, bearing});
+      return fitted;
+    }
+
+    function volumeFailed(message) {
+      setDisplayMode("2d");
+      setStatus(`3D display unavailable. ${message}`, "error");
+      bridge?.volumeFailed(window.sloppyReceptionRenderGeneration, message);
+    }
+
+    function drawVolume() {
+      if (displayMode !== "3d" || !volumeData || !layersAdded) return;
+      const range = valueRange();
+      const cellSize = volumeData.cell_size_m;
+      const sourceLabel = volumeData.source === "gps" ? "GPS altitude" : "Altitude (m)";
+      try {
+        if (!volumeLayer) volumeLayer = new window.ReceptionCubeLayer(map, maplibregl);
+        volumeLayer.setFrame({
+          origin: volumeData.origin,
+          cellSize,
+          layers: [{cubes: volumeData.cubes, opacity: heatmapOpacity}],
+          color: volumeColor(range),
+          colorKey: JSON.stringify(range),
+          sourceLabel,
+          describe: ([x, y, height, value, samples, recordings]) => [
+            telemetryLabel(),
+            `East ${formatValue(x * cellSize)} m · North ${formatValue(y * cellSize)} m`,
+            `Height ${formatValue(height * cellSize)} to ${formatValue((height + 1) * cellSize)} m`,
+            `${formatValue(value)} ${telemetryUnit()}`.trim(),
+            `${samples.toLocaleString()} samples · ${recordings.toLocaleString()} recordings`
+          ].join("\n"),
+          onError: volumeFailed
+        });
+      } catch (error) {
+        volumeFailed(error.message);
+        return;
+      }
+      if (!volumeData.cubes.length) {
+        setStatus(`No plottable ${sourceLabel} readings match this selection.`, "info");
+      } else {
+        setStatus("", "ok");
+      }
+      renderLegend(range);
+    }
+
+    function setVolumeData(data) {
+      if (!data || !Array.isArray(data.cubes) || !Array.isArray(data.origin) || !layersAdded) return false;
+      volumeData = data;
+      if (displayMode !== "3d") {
+        groundCamera = captureCamera();
+        displayMode = "3d";
+        popup?.remove();
+        map.getCanvas().style.cursor = "";
+        setGroundVisible(false);
+        map.jumpTo(volumeCamera || {...groundCamera, pitch: 55, bearing: -25});
+      }
+      drawVolume();
+      return displayMode === "3d";
+    }
+
+    function setDisplayMode(mode) {
+      if (mode !== "2d" || displayMode !== "3d") return mode === "2d";
+      volumeCamera = captureCamera();
+      displayMode = "2d";
+      volumeLayer?.clear();
+      setGroundVisible(true);
+      map.jumpTo(groundCamera);
+      setStatus("", "ok");
+      renderLegend(valueRange());
+      return true;
+    }
+
     function tooltipContent(properties) {
       const root = document.createElement("div");
       const title = document.createElement("div");
@@ -800,6 +916,7 @@ __BASEMAP_RUNTIME__
         map.setPaintProperty("reception-cells-outline", "line-opacity", outlineOpacity());
       }
       if (map && typeof map.triggerRepaint === "function") map.triggerRepaint();
+      drawVolume();
       return true;
     }
 
@@ -825,6 +942,7 @@ __BASEMAP_RUNTIME__
       }
       renderLegend(range);
       if (map && typeof map.triggerRepaint === "function") map.triggerRepaint();
+      drawVolume();
       return true;
     }
 
@@ -849,7 +967,10 @@ __BASEMAP_RUNTIME__
       }
       return {
         state: mapState,
-        ready: mapState === "ready" && layersAdded && renderedCellCount > 0,
+        ready: mapState === "ready" && layersAdded
+          && (displayMode === "3d" ? Boolean(volumeLayer?.getState().ready) : renderedCellCount > 0),
+        displayMode,
+        volume: volumeLayer?.getState() || null,
         cellCount: featureCollection.features.length,
         renderedCellCount,
         sourceCellCount,
@@ -889,7 +1010,7 @@ __BASEMAP_RUNTIME__
     function refreshMapViewport(options) {
       if (!map) return false;
       map.resize();
-      if (options && options.fit && !fitReceptionBounds()) return false;
+      if (options && options.fit && !fitDisplayedBounds()) return false;
       if (typeof map.triggerRepaint === "function") map.triggerRepaint();
       return true;
     }
@@ -955,12 +1076,14 @@ __BASEMAP_RUNTIME__
     }
 
     window.sloppyReceptionMap = {
-      fit: fitReceptionBounds,
+      fit: fitDisplayedBounds,
       refresh: refreshMapViewport,
       setOpacity,
       setColorScale,
       setBasemap,
       setImageryOpacity,
+      setDisplayMode,
+      setVolumeData,
       getState: debugState
     };
 
@@ -983,6 +1106,7 @@ __BASEMAP_RUNTIME__
         "__AUTO_COLOR_RANGE__": _json_for_script(auto_color_range),
         "__BASEMAP_CONFIG__": basemap_config_json,
         "__BASEMAP_RUNTIME__": BASEMAP_RUNTIME_JAVASCRIPT + IMAGERY_TILE_JAVASCRIPT,
+        "__RECEPTION_CUBES__": _cube_layer_script(),
         "__BACKGROUND__": background,
         "__PANEL_BG__": panel_bg,
         "__PANEL_FG__": panel_fg,

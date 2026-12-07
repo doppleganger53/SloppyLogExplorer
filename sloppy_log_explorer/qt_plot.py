@@ -645,10 +645,25 @@ class GpsPathWidget(QWidget):
         super().closeEvent(a0)
 
 
+class _ReceptionBridge(QObject):
+    volume_requested = pyqtSignal(int, str)
+    volume_failed = pyqtSignal(int, str)
+
+    @pyqtSlot(int, str)
+    def requestVolume(self, generation: int, request: str) -> None:
+        self.volume_requested.emit(generation, request)
+
+    @pyqtSlot(int, str)
+    def volumeFailed(self, generation: int, message: str) -> None:
+        self.volume_failed.emit(generation, message)
+
+
 class ReceptionMapWidget(QWidget):
     """Qt WebEngine host for a generated multi-flight reception map."""
 
     ready_changed = pyqtSignal(bool)
+    volume_requested = pyqtSignal(str)
+    volume_failed = pyqtSignal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -683,6 +698,12 @@ class ReceptionMapWidget(QWidget):
         if self._web_engine:
             self._view = QWebEngineView(self)
             self._page = _new_local_map_page(self._view)
+            self._channel = QWebChannel(self._page)
+            self._bridge = _ReceptionBridge(self._channel)
+            self._channel.registerObject("receptionBridge", self._bridge)
+            self._page.setWebChannel(self._channel)
+            self._bridge.volume_requested.connect(self._receive_volume_request)
+            self._bridge.volume_failed.connect(self._receive_volume_failure)
             self._page.loadFinished.connect(self._map_page_loaded)
         else:
             self._view = QTextEdit(self)
@@ -705,6 +726,35 @@ class ReceptionMapWidget(QWidget):
             return
         self._ready = ready
         self.ready_changed.emit(ready)
+
+    def _receive_volume_request(self, generation: int, request: str) -> None:
+        if generation == self._render_generation == self._loaded_render_generation:
+            self.volume_requested.emit(request)
+
+    def _receive_volume_failure(self, generation: int, message: str) -> None:
+        if generation == self._render_generation == self._loaded_render_generation:
+            self.volume_failed.emit(message)
+
+    def set_display_mode(self, mode: str, source: str) -> None:
+        if mode == "3d":
+            self._preserve_camera_on_resize = True
+            self._pending_viewport_fit = False
+        self._run_volume_command("setDisplayMode", mode, source)
+
+    def set_volume_data(self, data: dict[str, object]) -> None:
+        self._run_volume_command("setVolumeData", data)
+
+    def _run_volume_command(self, method: str, *args: object) -> None:
+        generation = self._render_generation
+        if self._page is None or self._loaded_render_generation != generation:
+            return
+        arguments = ", ".join(json.dumps(arg, allow_nan=False, separators=(",", ":")) for arg in args)
+        self._page.runJavaScript(
+            "(() => {"
+            f"if (window.sloppyReceptionRenderGeneration !== {generation}) return;"
+            f"window.sloppyReceptionMap?.{method}?.({arguments});"
+            "})();"
+        )
 
     def set_heatmap(self, payload: dict[str, object] | None, dark: bool = True) -> None:
         """Render a JSON-safe reception payload, replacing the previous map."""
@@ -734,6 +784,7 @@ class ReceptionMapWidget(QWidget):
         self._ready_poll_attempts = 0
         self._ready_state = None
         self._auto_fitted_generation = -1
+        self._preserve_camera_on_resize = False
         self._set_ready(False)
         render_payload = dict(self.payload) if self.payload is not None else None
         if render_payload is not None:
@@ -993,13 +1044,13 @@ class ReceptionMapWidget(QWidget):
 
     def showEvent(self, a0) -> None:
         super().showEvent(a0)
-        self._schedule_viewport_refresh(fit=True)
+        self._schedule_viewport_refresh(fit=not getattr(self, "_preserve_camera_on_resize", False))
 
     def resizeEvent(self, a0) -> None:
         super().resizeEvent(a0)
         # Recompute the zoom floor for the new canvas dimensions so the
         # automatic reception view cannot grow beyond its 2 km radius cap.
-        self._schedule_viewport_refresh(fit=True)
+        self._schedule_viewport_refresh(fit=not getattr(self, "_preserve_camera_on_resize", False))
 
     def closeEvent(self, a0) -> None:
         self._ready_poll_timer.stop()
