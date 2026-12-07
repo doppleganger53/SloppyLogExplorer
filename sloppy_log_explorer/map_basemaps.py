@@ -144,6 +144,8 @@ BASEMAP_RUNTIME_JAVASCRIPT = r"""
         // failed earlier in this document.
         naipFailed = false;
         gibsFailed = false;
+      } else if (typeof cancelImageryRevalidations === "function") {
+        cancelImageryRevalidations();
       }
       activeBasemap = requested;
       return reapplyBasemapState();

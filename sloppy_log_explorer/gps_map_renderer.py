@@ -498,6 +498,11 @@ __MEASUREMENT_RUNTIME__
     let flightBounds = null;
     let initialBearing = 0;
     let flightLayersAdded = false;
+    let styleReady = false;
+
+    function isBaseStyleReady() {
+      return Boolean(map && (styleReady || map.isStyleLoaded() || (map.style && map.style._loaded)));
+    }
     let elevationLayerReady = false;
     let elevationLayerError = "";
     let canvasPathReady = false;
@@ -1514,7 +1519,7 @@ __MEASUREMENT_RUNTIME__
       if (flightLayersAdded) {
         return;
       }
-      if (!map || !map.isStyleLoaded()) {
+      if (!isBaseStyleReady()) {
         return;
       }
       const geoJson = buildFlightGeoJson();
@@ -1829,6 +1834,7 @@ __MEASUREMENT_RUNTIME__
           setStatus("Map render error: " + details, "error");
         }
       };
+      map.once("style.load", () => { styleReady = true; });
       map.once("style.load", revealFlightPath);
       map.once("load", revealFlightPath);
       refreshMapViewport({ fit: true });
