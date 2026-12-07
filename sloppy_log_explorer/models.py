@@ -21,6 +21,7 @@ class GpsColumns:
     latitude_label: str | None = None
     longitude_label: str | None = None
     altitude_label: str | None = None
+    position_column: str | None = None
 
 
 @dataclass(frozen=True)

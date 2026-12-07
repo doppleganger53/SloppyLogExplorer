@@ -142,3 +142,28 @@ def test_cube_requests_read_archived_gps_without_modifying_the_source(tmp_path):
     history = build_history_cubes(records, SITE, [0], CHANNEL, 5, "altitude")
     assert history["logs"][0]["cubes"] == [[0, 0, 6, 65, 2]]
     assert archive.read_bytes() == original
+
+
+@pytest.mark.parametrize(("header", "cell_size", "expected"), [
+    ("GPS", 2, [[15, 40, 1], [16, 50, 1], [60, 60, 1], [65, 70, 1]]),
+    ("GPS", 5, [[6, 45, 2], [24, 60, 1], [26, 70, 1]]),
+    ("GPS(ft)", 2, [[15, 40, 1], [16, 50, 1], [18, 60, 1], [65, 70, 1]]),
+    ("GPS(ft)", 5, [[6, 45, 2], [7, 60, 1], [26, 70, 1]]),
+])
+def test_inline_gps_feet_are_converted_once_in_both_heatmaps(tmp_path, header, cell_size, expected):
+    path = tmp_path / "bundled.csv"
+    csv = (
+        f"Date,Time,{header},VFR(%)\n"
+        '2025-01-01,10:00:00,"40,-75,100 ft",40\n'
+        '2025-01-01,10:00:01,"110 feet,40N,75W",50\n'
+        '2025-01-01,10:00:02,"40,-75,120",60\n'
+        '2025-01-01,10:00:03,"40,-75,130 m",70\n'
+    )
+    path.write_text(csv, encoding="utf-8")
+    record = index_log(path, tmp_path)
+    assert record.status == "ok"
+
+    combined = build_reception_heatmap([record], CHANNEL, SITE, cell_size, height_source="gps")
+    history = build_history_cubes([record], SITE, [0], CHANNEL, cell_size, "gps")
+    assert combined["cubes"] == [[0, 0, *cell, 1] for cell in expected]
+    assert history["logs"][0]["cubes"] == [[0, 0, *cell] for cell in expected]
