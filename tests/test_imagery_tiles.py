@@ -1044,13 +1044,63 @@ def run_maplibre_checks(root: Path, *, restart_only: bool = False) -> None:
         sip.delete(pg)
         sip.delete(v)
 
+    def check_flight_altitude_exaggeration(pg: QWebEnginePage) -> None:
+        _run_js(pg, """
+            window.sloppyGpsMap.setCursor({
+                index: 1, row: 2, elapsedSeconds: 0.75, playing: true, speed: 2,
+                values: [{label: 'Altitude(m)', value: 30}]
+            });
+            window.originalElevationLayer = window.__sloppyDebugMap.getLayer('flight-elevation-layer');
+            true;
+        """)
+        _run_event_loop(100)
+        sample_script = """(() => {
+            const map = window.__sloppyDebugMap;
+            const layer = map.getLayer('flight-elevation-layer');
+            const {ribbonPositionBuffer} = layer.implementation;
+            const gl = map.painter.context.gl;
+            const previous = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+            const vertices = new Float32Array(18);
+            gl.bindBuffer(gl.ARRAY_BUFFER, ribbonPositionBuffer);
+            gl.getBufferSubData(gl.ARRAY_BUFFER, 0, vertices);
+            gl.bindBuffer(gl.ARRAY_BUFFER, previous);
+            const MercatorCoordinate = window.maplibregl.MercatorCoordinate;
+            const toMeters = (lat, z) => {
+                const ground = MercatorCoordinate.fromLngLat([0, lat]);
+                return Math.round(z / ground.meterInMercatorCoordinateUnits());
+            };
+            const {cursor, playback} = window.sloppyGpsMap.getState();
+            return {
+                heights: [toMeters(39.75, vertices[2]), toMeters(39.7505, vertices[8])],
+                checked: document.getElementById('exaggerateAltitude').checked,
+                sameLayer: layer === window.originalElevationLayer,
+                camera: [...map.getCenter().toArray(), map.getZoom(), map.getPitch(), map.getBearing()],
+                cursor, playback,
+                readout: document.querySelector('#currentPointReadout .readoutValue').textContent
+            };
+        })()"""
+        initial = _run_js(pg, sample_script)
+        assert initial["heights"] == [12, 112] and initial["checked"]
+        assert initial["cursor"]["elapsedSeconds"] == 0.75
+        assert initial["playback"]["playing"] and initial["readout"] == "30"
+        for heights, checked in [([12, 32], False), ([12, 112], True)]:
+            _run_js(pg, "document.getElementById('exaggerateAltitude').click(); true;")
+            for _ in range(30):
+                _run_event_loop(40)
+                sample = _run_js(pg, sample_script)
+                if sample["heights"] == heights:
+                    break
+            assert sample == {**initial, "heights": heights, "checked": checked}
+
     p0 = {"lat": 39.75, "lon": -75.25, "alt": 10, "elapsedSeconds": 0, "row": 1}
-    p1 = {"lat": 39.7505, "lon": -75.2495, "alt": 25, "elapsedSeconds": 1, "row": 2}
+    p1 = {"lat": 39.7505, "lon": -75.2495, "alt": 30, "elapsedSeconds": 1, "row": 2}
     gps_payload = {
         "status": "ok",
         "basemap": "imagery",
         "points": [p0, p1],
         "segments": [{"left": p0, "right": p1, "color": "#ff8800"}],
+        "altitudeStats": {"baseMeters": 10, "minimum": 10, "maximum": 30},
+        "timeline": {"enabled": True, "endElapsedSeconds": 1, "durationSeconds": 1},
     }
     heatmap_payload = {
         "status": "ok",
@@ -1137,6 +1187,7 @@ def run_maplibre_checks(root: Path, *, restart_only: bool = False) -> None:
             )
             views.append((v1, pg1))
             wait_settled(pg1)
+            check_flight_altitude_exaggeration(pg1)
             wait_pixel(v1, pg1, is_green, "initial green NAIP tile")
             wait_loader_idle(pg1)
             seeded_naip_paths = [p for p in state["counts"] if p.startswith("/naip/")]
