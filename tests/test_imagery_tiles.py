@@ -281,7 +281,9 @@ def run_protocol_checks(root: Path) -> None:
             const ctrl = new AbortController();
             {abort_js}
             try {{
-              return tileColor(await loadTile({{url:{url}}}, ctrl));
+              const result = await loadTile({{url:{url}}}, ctrl);
+              window.loadedTileExpires = result.expires;
+              return tileColor(result);
             }} catch (error) {{
               return error.name === "AbortError" ? "aborted" : "failed";
             }}
@@ -308,6 +310,27 @@ def run_protocol_checks(root: Path) -> None:
             "(async () => { while (!window.refreshedColor) await new Promise(r => setTimeout(r, 20)); "
             "return window.refreshedColor; })()",
         )
+
+    def modify_cached_tile(path: str, update: str) -> None:
+        assert eval_async(
+            page,
+            f"""new Promise(resolve => {{
+              const open = indexedDB.open("sloppy-imagery-v1", 3);
+              open.onsuccess = () => {{
+                const db = open.result;
+                const tx = db.transaction("tiles", "readwrite");
+                const store = tx.objectStore("tiles");
+                const read = store.get({json.dumps(base + path)});
+                read.onsuccess = () => {{
+                  const tile = read.result;
+                  if (!tile) {{ resolve(false); return; }}
+                  {update}
+                  store.put(tile);
+                }};
+                tx.oncomplete = () => {{ db.close(); resolve(true); }};
+              }};
+            }})""",
+        ) is True
 
     page2 = QWebEnginePage(profile)
     page2.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
@@ -551,40 +574,42 @@ def run_protocol_checks(root: Path) -> None:
 
         # 1b) no-cache with ETag + 304 Not Modified succeeds in foreground
         open_map(page, "foreground-validation", "{recheckIntervalMs: 60000}")
+        tile_config["/tile-expiry"] = {"body": green, "control": "max-age=3600"}
+        assert load(page, "/tile-expiry") == green_color
+        wait_idle(page)
+        assert _run_js(page, "Date.parse(window.loadedTileExpires) > Date.now() + 3_500_000") is True
+        modify_cached_tile("/tile-expiry", "tile.freshUntil = Date.now() - 1000;")
+        assert load(page, "/tile-expiry") == green_color
+        assert _run_js(page, "Date.parse(window.loadedTileExpires) - Date.now()") in range(50_000, 60_001)
+        assert counts["/tile-expiry"] == 1
+
         tile_config["/nocache-304"] = {"body": green, "control": "no-cache", "etag": '"nc-1"'}
         assert load(page, "/nocache-304") == green_color
         wait_idle(page)
         assert load(page, "/nocache-304") == green_color
+        assert _run_js(page, "Date.parse(window.loadedTileExpires)") == 0
         assert counts["/nocache-304"] == 2 and conditional_counts["/nocache-304"] == 1
         failing.add("/nocache-304")
         assert load(page, "/nocache-304") == "failed"
         failing.clear()
 
         # An intact validator can still point at a locally corrupt cached body.
-        tile_config["/corrupt-304"] = {"body": green, "control": "no-cache", "etag": '"corrupt"'}
+        tile_config["/corrupt-304"] = {
+            "body": green, "control": "no-cache", "etag": '"corrupt"', "acq_date": "2025-05-01"
+        }
         assert load(page, "/corrupt-304") == green_color
         wait_idle(page)
-        assert eval_async(
-            page,
-            f"""new Promise(resolve => {{
-              const open = indexedDB.open("sloppy-imagery-v1", 3);
-              open.onsuccess = () => {{
-                const db = open.result;
-                const tx = db.transaction("tiles", "readwrite");
-                const store = tx.objectStore("tiles");
-                const read = store.get({json.dumps(base + "/corrupt-304")});
-                read.onsuccess = () => {{
-                  const tile = read.result;
-                  if (!tile) {{ resolve(false); return; }}
-                  tile.blob = new Blob([new Uint8Array(tile.size)], {{type: "image/png"}});
-                  store.put(tile);
-                }};
-                tx.oncomplete = () => {{ db.close(); resolve(true); }};
-              }};
-            }})""",
-        ) is True
+        corrupt_blob = 'tile.blob = new Blob([new Uint8Array(tile.size)], {type: "image/png"});'
+        modify_cached_tile("/corrupt-304", corrupt_blob)
         assert load(page, "/corrupt-304") == green_color
         assert counts["/corrupt-304"] == 3 and conditional_counts["/corrupt-304"] == 1
+        wait_idle(page)
+        modify_cached_tile("/corrupt-304", corrupt_blob)
+        # A corrupt newer entry cannot replace a usable downloaded bitmap.
+        tile_config["/corrupt-304"] = {
+            "body": magenta, "control": "no-cache", "etag": '"older"', "acq_date": "2024-05-01"
+        }
+        assert load(page, "/corrupt-304") == "220,30,190,255"
 
         # 6) Byte budget, mixed sizes, LRU access, replacement, removal, and multi-doc writes
         small_a = _make_padded_png(10, 20, 30, 1000)

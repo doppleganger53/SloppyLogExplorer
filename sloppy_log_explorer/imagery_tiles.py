@@ -725,6 +725,13 @@ IMAGERY_TILE_JAVASCRIPT = r"""
         return Boolean(entry && entry.blob && !entry.noCache && Number.isFinite(entry.freshUntil) && entry.freshUntil > now);
       }
 
+      function tileResult(image, entry, reloadAt = isFresh(entry) ? entry.freshUntil : 0) {
+        // MapLibre keeps a tile's previous expiry if the protocol omits it.
+        // An epoch timestamp clears the timer; a future timestamp replaces it.
+        const expiry = reloadAt ? Math.max(reloadAt, Date.now() + 1000) : 0;
+        return {data: image, expires: new Date(expiry).toUTCString()};
+      }
+
       function canServeStale(entry, now = Date.now()) {
         if (!entry || !entry.blob || entry.noCache || entry.mustRevalidate) return false;
         if (entry.legacy) {
@@ -1325,7 +1332,7 @@ IMAGERY_TILE_JAVASCRIPT = r"""
               const image = await decodeCachedBitmap(refreshToken.blob, signal);
               if (image) {
                 recordVisibleTarget(url, sourceId, tileId);
-                return {data: image};
+                return tileResult(image, null);
               }
             }
             const refreshed = await lookup(url);
@@ -1335,12 +1342,7 @@ IMAGERY_TILE_JAVASCRIPT = r"""
               if (image) {
                 touchTile(url);
                 recordVisibleTarget(url, sourceId, tileId);
-                return {
-                  data: image,
-                  expires: isFresh(refreshed) && refreshed.freshUntil > Date.now() + 1000
-                    ? new Date(refreshed.freshUntil).toUTCString()
-                    : undefined,
-                };
+                return tileResult(image, refreshed);
               }
               storeTile(url, null);
             }
@@ -1358,15 +1360,13 @@ IMAGERY_TILE_JAVASCRIPT = r"""
             touchTile(url);
             recordVisibleTarget(url, sourceId, tileId);
             if (isFresh(cached, now)) {
-              return {
-                data: image,
-                expires: cached.freshUntil > now + 1000
-                  ? new Date(cached.freshUntil).toUTCString()
-                  : undefined,
-              };
+              return tileResult(image, cached, cached.freshUntil);
             }
             scheduleBackgroundRevalidation(url, cached);
-            return {data: image};
+            const checkAt = (cached.revalidatedAt || cached.saved || 0) + recheckIntervalMs;
+            const nextCheck = checkAt > now ? checkAt : now + Math.max(recheckIntervalMs, errorBackoffMs);
+            const staleLimit = cached.legacy ? cached.staleUntil : cached.staleWhileRevalidateLimit;
+            return tileResult(image, cached, Math.min(nextCheck, staleLimit ?? Infinity));
           }
           cached = null;
           storeTile(url, null);
@@ -1402,12 +1402,7 @@ IMAGERY_TILE_JAVASCRIPT = r"""
                 const merged = mergeNotModifiedEntry(url, cached, response, requestedAt);
                 storeTile(url, merged);
                 recordVisibleTarget(url, sourceId, tileId);
-                return {
-                  data: image,
-                  expires: merged && isFresh(merged) && merged.freshUntil > Date.now() + 1000
-                    ? new Date(merged.freshUntil).toUTCString()
-                    : undefined,
-                };
+                return tileResult(image, merged);
               }
               if (response.status === 429) {
                 recordRateLimitBackoff(url, response);
@@ -1431,29 +1426,27 @@ IMAGERY_TILE_JAVASCRIPT = r"""
               if (cached && cached.blob && cached.captureDate) {
                 const incomingCapture = parseCaptureDate(response.headers);
                 if (compareCaptureDates(incomingCapture, cached.captureDate) === -1) {
-                  const kept = Object.assign({}, cached, {
-                    revalidatedAt: Date.now(),
-                    legacy: false,
-                    preserveLastUsed: false,
+                  const keptImage = await decodeCachedBitmap(cached.blob, signal).catch(error => {
+                    image.close();
+                    throw error;
                   });
-                  storeTile(url, kept);
-                  recordVisibleTarget(url, sourceId, tileId);
-                  const keptImage = await decodeCachedBitmap(cached.blob, signal);
-                  if (typeof image.close === "function") {
-                    try { image.close(); } catch {}
+                  if (keptImage) {
+                    image.close();
+                    const kept = Object.assign({}, cached, {
+                      revalidatedAt: Date.now(),
+                      legacy: false,
+                      preserveLastUsed: false,
+                    });
+                    storeTile(url, kept);
+                    recordVisibleTarget(url, sourceId, tileId);
+                    return tileResult(keptImage, kept);
                   }
-                  if (keptImage) return {data: keptImage};
                 }
               }
               const entry = cacheEntry(url, blob, response, requestedAt, cached);
               storeTile(url, entry);
               recordVisibleTarget(url, sourceId, tileId);
-              return {
-                data: image,
-                expires: entry && isFresh(entry) && entry.freshUntil > Date.now() + 1000
-                  ? new Date(entry.freshUntil).toUTCString()
-                  : undefined,
-              };
+              return tileResult(image, entry);
             } catch (error) {
               signal.throwIfAborted();
               const delay = retryDelay(response?.ok ? null : response, attempt, error);
@@ -1470,7 +1463,7 @@ IMAGERY_TILE_JAVASCRIPT = r"""
                 if (image) {
                   touchTile(url);
                   recordVisibleTarget(url, sourceId, tileId);
-                  return {data: image};
+                  return tileResult(image, cached);
                 }
                 cached = null;
                 storeTile(url, null);
