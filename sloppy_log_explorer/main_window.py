@@ -642,6 +642,8 @@ class MainWindow(QMainWindow):
         channel_row.addWidget(self.reception_channel_combo, 1)
         channel_row.addWidget(QLabel("Grid"))
         self.reception_grid_combo = QComboBox()
+        # Short labels still need room for the popup's menu margins.
+        self.reception_grid_combo.setMinimumContentsLength(6)
         for size in (5, 2):
             self.reception_grid_combo.addItem(f"{size} m", size)
         self.reception_grid_combo.currentIndexChanged.connect(
@@ -765,6 +767,7 @@ class MainWindow(QMainWindow):
         display_row = QHBoxLayout()
         display_row.addWidget(QLabel("Display"))
         self.reception_display_combo = QComboBox()
+        self.reception_display_combo.setMinimumContentsLength(6)
         self.reception_display_combo.addItem("2D", "2d")
         self.reception_display_combo.addItem("3D", "3d")
         self.reception_display_combo.setAccessibleName("HeatMap display")

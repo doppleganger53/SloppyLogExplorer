@@ -83,6 +83,7 @@ def check_combined_volume(root: Path) -> None:
         # Use a user-adjusted ground viewport, independent of the default fit.
         js(f"window.__sloppyReceptionDebugMap.jumpTo({{center:{json.dumps(origin)},zoom:17.8}}); true")
         before = wait_ready("2d")
+        ground_pitch_limit = js("window.__sloppyReceptionDebugMap.getMaxPitch()")
         source_js = "window.__sloppyReceptionDebugMap.getSource('reception-cells').serialize().data"
         ground_cells = js(source_js)
         assert ground_cells["features"]
@@ -142,8 +143,12 @@ def check_combined_volume(root: Path) -> None:
             x, y = round(point["x"] * image.devicePixelRatio()), round(point["y"] * image.devicePixelRatio())
             colors = [image.pixelColor(x + dx, y + dy).getRgb()[:3] for dx in range(-3, 4) for dy in range(-3, 4)]
             assert any(max(rgb) - min(rgb) > 28 for rgb in colors), f"No colored cube rendered at {point}"
+        js("window.__sloppyReceptionDebugMap.jumpTo({pitch:95}); true")
+        _run_event_loop(200)
         volume_camera = wait_ready("3d")["camera"]
-        assert volume_camera["bearing"] == 35 and volume_camera["pitch"] == 48
+        assert volume_camera["bearing"] == 35 and volume_camera["pitch"] == pytest.approx(89.9)
+        assert js("""Array.from(window.__sloppyReceptionDebugMap
+            .getLayer('reception-cubes').implementation.matrix).every(Number.isFinite)""")
 
         assert js("window.sloppyReceptionMap.setDisplayMode('2d')")
         restored = wait_ready("2d")
@@ -153,6 +158,7 @@ def check_combined_volume(root: Path) -> None:
         for key in ("range", "opacity", "basemap", "cellCount"):
             assert restored[key] == before[key], (key, before[key], restored[key])
         assert js(source_js) == ground_cells
+        assert js("window.__sloppyReceptionDebugMap.getMaxPitch()") == ground_pitch_limit
         assert not js("Boolean(window.__sloppyReceptionDebugMap.getLayer('reception-cubes'))")
 
         assert js(f"window.sloppyReceptionMap.setVolumeData({json.dumps(data)})")

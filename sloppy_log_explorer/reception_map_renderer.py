@@ -302,6 +302,7 @@ __BASEMAP_RUNTIME__
     let volumeData = null;
     let displayMode = "2d";
     let groundCamera = null;
+    let groundPitchLimit;
     let volumeCamera = null;
     let bridge = null;
     if (window.qt?.webChannelTransport && typeof QWebChannel === "function") {
@@ -825,10 +826,12 @@ __BASEMAP_RUNTIME__
       volumeData = data;
       if (displayMode !== "3d") {
         groundCamera = captureCamera();
+        groundPitchLimit = map.getMaxPitch();
         displayMode = "3d";
         popup?.remove();
         map.getCanvas().style.cursor = "";
         setGroundVisible(false);
+        map.setMaxPitch(basemapConfig.groundLevelPitch);
         map.jumpTo(volumeCamera || {...groundCamera, pitch: 55, bearing: -25});
       }
       drawVolume();
@@ -842,6 +845,7 @@ __BASEMAP_RUNTIME__
       volumeLayer?.clear();
       setGroundVisible(true);
       map.jumpTo(groundCamera);
+      map.setMaxPitch(groundPitchLimit);
       setStatus("", "ok");
       renderLegend(valueRange());
       return true;

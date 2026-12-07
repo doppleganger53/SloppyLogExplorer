@@ -1091,6 +1091,19 @@ def run_maplibre_checks(root: Path, *, restart_only: bool = False) -> None:
                 if sample["heights"] == heights:
                     break
             assert sample == {**initial, "heights": heights, "checked": checked}
+        assert _run_js(pg, """(() => {
+            const map = window.__sloppyDebugMap;
+            const api = window.sloppyGpsMap;
+            const camera = {center:map.getCenter(), zoom:map.getZoom(),
+                pitch:map.getPitch(), bearing:map.getBearing()};
+            const gesturePitch = map.jumpTo({pitch:95}).getPitch();
+            api.setCameraMode('ground', {animate:false, fit:false});
+            const groundPitch = map.getPitch();
+            api.setCameraMode('orbit', {animate:false, fit:false});
+            map.jumpTo(camera);
+            return Math.abs(gesturePitch - 89.9) < 1e-6
+                && Math.abs(groundPitch - 89.9) < 1e-6 && map.dragRotate.isEnabled();
+        })()""")
 
     p0 = {"lat": 39.75, "lon": -75.25, "alt": 10, "elapsedSeconds": 0, "row": 1}
     p1 = {"lat": 39.7505, "lon": -75.2495, "alt": 30, "elapsedSeconds": 1, "row": 2}

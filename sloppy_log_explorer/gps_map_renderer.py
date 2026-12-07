@@ -11,6 +11,7 @@ from .gps_measurement import MEASUREMENT_RUNTIME_JAVASCRIPT
 from .imagery_tiles import IMAGERY_TILE_JAVASCRIPT
 from .map_basemaps import (
     BASEMAP_RUNTIME_JAVASCRIPT,
+    MAP_GROUND_LEVEL_PITCH,
     OPENSTREETMAP_RASTER_TILE_MAX_ZOOM,
     OPENSTREETMAP_RASTER_TILE_URL,
     build_basemap_config,
@@ -19,7 +20,7 @@ from .map_basemaps import (
 MAPLIBRE_VERSION = "6.4.1"
 MAP_MAX_ZOOM = 19
 MAP_FIT_MAX_ZOOM = 17
-MAP_MAX_PITCH = 85
+MAP_MAX_PITCH = MAP_GROUND_LEVEL_PITCH
 ALTITUDE_EXAGGERATION = 5.0
 ALTITUDE_FLOOR_METERS = 12.0
 
@@ -455,7 +456,7 @@ def build_gps_map_html(payload: dict[str, object], dark: bool = True) -> str:
     const basemapConfig = __BASEMAP_CONFIG__;
     const mapMaxZoom = Number(flightData.mapMaxZoom) || 19;
     const mapFitMaxZoom = Number(flightData.mapFitMaxZoom) || Math.min(17, mapMaxZoom);
-    const mapMaxPitch = Number(flightData.mapMaxPitch) || 85;
+    const mapMaxPitch = Number(flightData.mapMaxPitch) || basemapConfig.groundLevelPitch;
     const rasterTileUrls = Array.isArray(flightData.rasterTileUrls) && flightData.rasterTileUrls.length
       ? flightData.rasterTileUrls
       : ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"];
@@ -1680,7 +1681,7 @@ __MEASUREMENT_RUNTIME__
       const fit = !!(options && options.fit);
       const modePitch = requestedMode === "top"
         ? 0
-        : (requestedMode === "ground" ? Math.min(84, mapMaxPitch) : Math.min(54, mapMaxPitch));
+        : (requestedMode === "ground" ? mapMaxPitch : Math.min(54, mapMaxPitch));
       const modeBearing = requestedMode === "top" ? 0 : initialBearing;
       const centerPoint = requestedMode === "ground"
         ? coordinateFromPoint(flightData.points[0])

@@ -217,9 +217,9 @@ def check_volume_round_trip(js, run_event_loop, requests, failures, native):
         assert js("""document.querySelector('[data-height-source="GPS altitude"]').textContent
             .includes("Height above surface (m, assumed)")""")
         assert js("window.__sloppyReceptionDebugMap.dragRotate.isEnabled()")
-        js("window.__sloppyReceptionDebugMap.jumpTo({bearing:38,pitch:43})")
+        js("window.__sloppyReceptionDebugMap.jumpTo({bearing:38,pitch:95})")
         camera = js("getState().volume.camera")
-        assert isclose(camera["bearing"], 38) and isclose(camera["pitch"], 43), camera
+        assert isclose(camera["bearing"], 38) and isclose(camera["pitch"], 89.9), camera
         assert js("Object.keys(window.__sloppyReceptionDebugMap.getStyle().sources).length") == 0
         js("sloppyReceptionMap.setBasemap('imagery'); sloppyReceptionMap.setImageryOpacity(.41)")
         wait_for(lambda: js("getState().volume?.ready && Boolean(window.__sloppyReceptionDebugMap.getLayer('usgs-naip-raster-base'))"))
@@ -228,6 +228,7 @@ def check_volume_round_trip(js, run_event_loop, requests, failures, native):
         wait_for(lambda: js("getState().volume?.ready"))
         assert js("Object.keys(window.__sloppyReceptionDebugMap.getStyle().sources).length") == 0
         assert isclose(js("getState().volume.camera.bearing"), camera["bearing"])
+        assert isclose(js("getState().volume.camera.pitch"), camera["pitch"])
     else:
         assert js("drawnVolume.layers.map(layer => layer.cubes[0].slice(0,4))") == [
             [0, 0, 2, 40], [0, 0, 6, 100],

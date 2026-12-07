@@ -778,6 +778,7 @@ function applyTiles(value, threeD = volumeActive) {
         try {
             const created = new maplibregl.Map({
                 container:"tiles",interactive:true,attributionControl:false,minZoom:0,maxZoom:24,
+                maxPitch:basemapConfig.groundLevelPitch,
                 style:{version:8,sources:offline ? {} : basemapConfig.sources,layers:offline ? [] : basemapRasterLayers()},
                 center:[dataset.center[1],dataset.center[0]],zoom:15
             });
