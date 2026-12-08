@@ -8,7 +8,7 @@ import sqlite3
 import time
 import traceback
 from bisect import bisect_left, bisect_right
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
@@ -201,6 +201,12 @@ class MainWindow(QMainWindow):
         self._reception_heatmap_task: ReceptionTask | None = None
         self._reception_map_payload: dict[str, object] | None = None
         self._reception_view_loaded = False
+        self._reception_volume_task: ReceptionTask | None = None
+        self._reception_volume_key: tuple[object, ...] | None = None
+        self._reception_volume_request_id: int | None = None
+        self._reception_volume_cache: OrderedDict[tuple[object, ...], dict[str, object]] = OrderedDict()
+        self._combined_volume_inputs: tuple[Any, ...] | None = None
+        self._history_volume_inputs: tuple[Any, ...] | None = None
         self._history_site_signature: tuple[object, ...] | None = None
         self._shared_reception_basemap = BASEMAP_OPENSTREETMAP
         self._reception_tasks: set[ReceptionTask] = set()
@@ -636,6 +642,8 @@ class MainWindow(QMainWindow):
         channel_row.addWidget(self.reception_channel_combo, 1)
         channel_row.addWidget(QLabel("Grid"))
         self.reception_grid_combo = QComboBox()
+        # Short labels still need room for the popup's menu margins.
+        self.reception_grid_combo.setMinimumContentsLength(6)
         for size in (5, 2):
             self.reception_grid_combo.addItem(f"{size} m", size)
         self.reception_grid_combo.currentIndexChanged.connect(
@@ -756,6 +764,29 @@ class MainWindow(QMainWindow):
         self.reception_opacity_slider.valueChanged.connect(self.reception_opacity_changed)
         layout.addLayout(opacity_row)
 
+        display_row = QHBoxLayout()
+        display_row.addWidget(QLabel("Display"))
+        self.reception_display_combo = QComboBox()
+        self.reception_display_combo.setMinimumContentsLength(6)
+        self.reception_display_combo.addItem("2D", "2d")
+        self.reception_display_combo.addItem("3D", "3d")
+        self.reception_display_combo.setAccessibleName("HeatMap display")
+        self.reception_display_combo.setEnabled(False)
+        display_row.addWidget(self.reception_display_combo)
+        self.reception_height_label = QLabel("Height source")
+        display_row.addWidget(self.reception_height_label)
+        self.reception_height_combo = QComboBox()
+        self.reception_height_combo.setAccessibleName("Height source")
+        self.reception_height_combo.addItem("GPS altitude", "gps")
+        self.reception_height_combo.addItem("Altitude (m)", "altitude")
+        display_row.addWidget(self.reception_height_combo)
+        self.reception_volume_status = QLabel()
+        self.reception_volume_status.setWordWrap(True)
+        display_row.addWidget(self.reception_volume_status, 1)
+        self.reception_height_label.hide()
+        self.reception_height_combo.hide()
+        layout.addLayout(display_row)
+
         self.reception_result_status = QLabel("No reception heatmap generated.")
         self.reception_result_status.setObjectName("summary")
         self.reception_result_status.setWordWrap(True)
@@ -763,6 +794,11 @@ class MainWindow(QMainWindow):
 
         self.reception_view = ReceptionMapWidget()
         layout.addWidget(self.reception_view, 1)
+        self.reception_display_combo.currentIndexChanged.connect(self._reception_display_changed)
+        self.reception_height_combo.currentIndexChanged.connect(self._reception_display_changed)
+        self.reception_view.ready_changed.connect(self.reception_display_combo.setEnabled)
+        self.reception_view.volume_requested.connect(self._request_history_volume)
+        self.reception_view.volume_failed.connect(self._reception_volume_failed)
         self.reception_basemap_combo.currentIndexChanged.connect(
             self.reception_basemap_changed
         )
@@ -828,6 +864,7 @@ class MainWindow(QMainWindow):
         )
 
     def _set_reception_map_payload(self, payload: dict[str, object] | None, force: bool = False) -> None:
+        self._reset_reception_volume()
         self._reception_map_payload = dict(payload) if payload is not None else None
         if self._reception_map_payload is not None:
             self._reception_map_payload["opacity"] = self.reception_opacity_slider.value() / 100.0
@@ -842,6 +879,169 @@ class MainWindow(QMainWindow):
             return
         self.reception_view.set_heatmap(self._reception_map_payload, dark=self.dark_mode)
         self._reception_view_loaded = True
+
+    def _cancel_reception_volume(self) -> None:
+        if self._reception_volume_task is not None:
+            self._reception_volume_task.cancel()
+        self._reception_volume_task = None
+        self._reception_volume_key = None
+        self._reception_volume_request_id = None
+
+    def _reset_reception_volume(self) -> None:
+        self._cancel_reception_volume()
+        self._reception_volume_cache.clear()
+        self.reception_display_combo.setCurrentIndex(0)
+        self.reception_display_combo.setEnabled(False)
+        self.reception_volume_status.clear()
+
+    def _reception_display_changed(self, *_args) -> None:
+        mode = self.reception_display_combo.currentData()
+        source = self.reception_height_combo.currentData()
+        history = self.reception_mode_combo.currentData() == "history"
+        volume = mode == "3d"
+        self.reception_height_combo.setVisible(volume)
+        self.reception_height_label.setVisible(volume)
+        if not volume:
+            self._cancel_reception_volume()
+            self.reception_volume_status.clear()
+        self.reception_view.set_display_mode(mode, source)
+        if volume and not history and self._combined_volume_inputs is not None:
+            from .reception import build_reception_heatmap
+
+            records, column, center, size, reference, normalization, limits = self._combined_volume_inputs
+
+            def work(progress, is_cancelled):
+                return build_reception_heatmap(
+                    records, column, center, cell_size_m=size, reference_column=reference,
+                    normalization_mode=normalization, reference_range=limits,
+                    height_source=source, progress=progress, is_cancelled=is_cancelled,
+                )
+
+            self._start_reception_volume(("combined", source), work)
+
+    def _request_history_volume(self, request: str) -> None:
+        if self.reception_mode_combo.currentData() != "history":
+            return
+        try:
+            selection = json.loads(request)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(selection, dict) or type(selection.get("requestId")) is not int:
+            return
+        if not selection.get("source"):
+            self._cancel_reception_volume()
+            self.reception_volume_status.clear()
+            return
+        request_id = selection["requestId"]
+        source = selection["source"]
+        size = selection.get("cellSize")
+        channel = selection.get("channel")
+        ids = selection.get("ids")
+        payload = self._reception_map_payload or {}
+        if (
+            self.reception_display_combo.currentData() != "3d"
+            or source != self.reception_height_combo.currentData()
+            or size not in (2, 5)
+            or not isinstance(channel, str)
+            or not isinstance(ids, list)
+            or self._history_volume_inputs is None
+            or payload.get("kind") != "history"
+        ):
+            return
+        displayed = {log["id"] for log in payload["logs"] if "id" in log}
+        if any(type(index) is not int or index not in displayed for index in ids):
+            return
+        records, center, origin = self._history_volume_inputs
+        indices = tuple(sorted(set(ids)))
+
+        def work(progress, is_cancelled):
+            from .history_sources import build_history_cubes
+
+            return build_history_cubes(
+                records, center, indices, channel, int(size), source, grid_origin=origin,
+                progress=progress, is_cancelled=is_cancelled,
+            )
+
+        self._start_reception_volume(("history", source, int(size), channel, indices), work, request_id)
+
+    def _start_reception_volume(
+        self, key: tuple[object, ...], work: TaskFunction, request_id: int | None = None,
+    ) -> None:
+        if self._reception_volume_task is not None and key == self._reception_volume_key:
+            self._reception_volume_request_id = request_id
+            return
+        self._cancel_reception_volume()
+        cached = self._reception_volume_cache.get(key)
+        if cached is not None:
+            self._reception_volume_cache.move_to_end(key)
+            self._display_reception_volume(key, cached, request_id)
+            return
+        self.reception_volume_status.setText("Preparing 3D…")
+        task = ReceptionTask(work)
+        self._reception_volume_task = task
+        self._reception_volume_key = key
+        self._reception_volume_request_id = request_id
+        self._reception_tasks.add(task)
+
+        def completed(result):
+            if task is not self._reception_volume_task:
+                return
+            active_request = self._reception_volume_request_id
+            self._cancel_reception_volume()
+            if not isinstance(result, dict) or result.get("status") in {"error", "cancelled"}:
+                self._reception_volume_error("Could not prepare height data.", active_request)
+                return
+            if not result.get("error_count") and not any(
+                result.get("counts", {}).get(reason) for reason in ("read_error", "changed_since_index")
+            ):
+                self._reception_volume_cache[key] = result
+                if len(self._reception_volume_cache) > 4:
+                    self._reception_volume_cache.popitem(last=False)
+            self._display_reception_volume(key, result, active_request)
+
+        def failed(details):
+            if task is self._reception_volume_task:
+                active_request = self._reception_volume_request_id
+                self._cancel_reception_volume()
+                message = details.strip().splitlines()[-1] if details.strip() else "Unknown error"
+                self._reception_volume_error(message, active_request)
+
+        task.signals.result.connect(completed)
+        task.signals.failed.connect(failed)
+        task.signals.finished.connect(lambda: self._reception_tasks.discard(task))
+        self._reception_pool.start(task)
+
+    def _display_reception_volume(
+        self, key: tuple[object, ...], result: dict[str, object], request_id: int | None,
+    ) -> None:
+        if key[0] == "history":
+            self.reception_volume_status.clear()
+            self.reception_view.set_volume_data({**result, "source": key[1], "requestId": request_id})
+            return
+        coverage = result["coverage"]
+        eligible = coverage["eligibleRecordings"]
+        readings = coverage["eligibleReadings"]
+        labels = (("gps", "GPS"), ("altitude", "Altitude"))
+        details = [
+            f"{label} {coverage[source]['recordings']:,}/{eligible:,} recordings, "
+            f"{coverage[source]['readings']:,}/{readings:,} readings"
+            for source, label in labels
+        ]
+        if result.get("error_count"):
+            details.append(f"{result['error_count']} recordings could not be reread")
+        self.reception_volume_status.setText(" · ".join(details))
+        self.reception_view.set_volume_data({**result, "source": key[1]})
+
+    def _reception_volume_error(self, message: str, request_id: int | None) -> None:
+        if request_id is not None:
+            self.reception_view.set_volume_data({"requestId": request_id, "error": message})
+            self.reception_volume_status.clear()
+        else:
+            self._reception_volume_failed(message)
+
+    def _reception_volume_failed(self, message: str) -> None:
+        self.reception_display_combo.setCurrentIndex(0)
+        self.reception_volume_status.setText(f"3D display unavailable. {message}")
 
     def _rebuild_reception_site_combo(self, selected_site_id: object = None) -> int:
         """Sort and rebuild the site selector without emitting a site change."""
@@ -968,6 +1168,7 @@ class MainWindow(QMainWindow):
             return
         self.cancel_reception_heatmap(silent=True)
         self._history_site_signature = signature
+        self._history_volume_inputs = (records, site_center, grid_origin)
         self._set_reception_map_payload({"status": "empty", "message": "Preparing reception history…"})
 
         def work(progress, is_cancelled):
@@ -1398,6 +1599,10 @@ class MainWindow(QMainWindow):
                 self.reception_reference_max_spin.value(),
             )
 
+        self._combined_volume_inputs = (
+            records, telemetry_column, center, cell_size, reference_column, normalization_mode, reference_range,
+        )
+
         def work(progress, is_cancelled):
             from .reception import build_reception_heatmap
 
@@ -1443,6 +1648,9 @@ class MainWindow(QMainWindow):
         # being applied after a site, date, channel, or library change.
         self._reception_heatmap_generation += 1
         self._history_site_signature = None
+        self._combined_volume_inputs = None
+        self._history_volume_inputs = None
+        self._reset_reception_volume()
         task = self._reception_heatmap_task
         if task is None:
             return

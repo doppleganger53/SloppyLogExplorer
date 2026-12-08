@@ -14,6 +14,8 @@ BASEMAP_CHOICES = (
 )
 
 DEFAULT_IMAGERY_OPACITY = 1.0
+# At exactly 90° the flat basemap is edge-on and disappears.
+MAP_GROUND_LEVEL_PITCH = 89.9
 
 OPENSTREETMAP_RASTER_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 OPENSTREETMAP_RASTER_TILE_MAX_ZOOM = 19
@@ -258,6 +260,7 @@ def build_basemap_config(payload: Mapping[str, object] | None = None) -> dict[st
     return {
         "selected": selected,
         "imageryOpacity": opacity,
+        "groundLevelPitch": MAP_GROUND_LEVEL_PITCH,
         "naipBounds": list(USGS_NAIP_BOUNDS),
         "sources": {
             "osm-raster-source": {

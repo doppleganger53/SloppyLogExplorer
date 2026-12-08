@@ -6,7 +6,7 @@ import hashlib
 import os
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,7 +18,7 @@ from zlib import error as DeflateError
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
 from .library import _archive_directory, in_nonflight_archive
-from .models import LibraryLogInfo, ReceptionLogRecord
+from .models import LibraryLogInfo, LoadedLog, ReceptionLogRecord
 from .parser import LOG_EXTENSIONS, _model_from_path, load_log
 from .spektrum_history import recording_date, write_reception_csv
 
@@ -191,22 +191,25 @@ class RecordingReader:
             yield path, model, date_source
 
 
-def build_site_history(
-    records: Iterable[ReceptionLogRecord | Mapping[str, Any]],
-    site_center: tuple[float, float],
+def _build_history_logs(
+    records: Iterable[tuple[int, ReceptionLogRecord | Mapping[str, Any]]],
+    summarize: Callable[[LoadedLog, Callable[[], None]], dict],
     progress: Callable[[int, int, str], None] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
-    *, grid_origin: tuple[float, float] | None = None,
-) -> dict:
-    from .history_cells import bin_history_recording, history_site_bounds
+    *,
+    verify_after_read: bool = False,
+) -> tuple[list[dict], dict[str, int]]:
     from .reception import _coerce_record
 
-    selected = sorted((_coerce_record(record) for record in records), key=lambda r: r.file_path)
+    selected = sorted(
+        ((record_id, _coerce_record(record)) for record_id, record in records),
+        key=lambda entry: entry[1].file_path,
+    )
     logs = []
     counts: Counter[str] = Counter()
     if selected:
-        with closing(RecordingReader(selected[0].library_root, is_cancelled)) as reader:
-            for index, record in enumerate(selected, 1):
+        with closing(RecordingReader(selected[0][1].library_root, is_cancelled)) as reader:
+            for index, (record_id, record) in enumerate(selected, 1):
                 reader.check_cancelled()
                 if record.status != "ok":
                     counts[record.status] += 1
@@ -218,13 +221,16 @@ def build_site_history(
                     source.verify_fingerprint(record)
                     with reader.csv(source) as (path, model, date_source):
                         log = load_log(path, reader.root)
-                        grids = bin_history_recording(log, site_center, grid_origin=grid_origin)
-                    if not grids["5"]:
-                        raise SourceUnavailable("no_paired_reception")
+                        summary = summarize(log, reader.check_cancelled)
+                    if verify_after_read:
+                        reader.check_cancelled()
+                        reader.lookup(record.file_path).verify_fingerprint(record)
                     logs.append({
+                        "id": record_id,
                         "date": record.flight_date.isoformat(), "model": model,
-                        "inferred": record.date_inferred, "grids": grids,
+                        "inferred": record.date_inferred,
                         "dateSource": date_source or ("mtime" if record.date_inferred else "recorded"),
+                        **summary,
                     })
                     counts["included"] += 1
                 except SourceUnavailable as exc:
@@ -233,8 +239,65 @@ def build_site_history(
                     counts["read_error"] += 1
                 if progress:
                     progress(index, len(selected), name)
+            if verify_after_read:
+                reader.check_cancelled()
     logs.sort(key=lambda log: (log["date"], log["model"]))
+    return logs, dict(counts)
+
+
+def build_site_history(
+    records: Iterable[ReceptionLogRecord | Mapping[str, Any]],
+    site_center: tuple[float, float],
+    progress: Callable[[int, int, str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    *, grid_origin: tuple[float, float] | None = None,
+) -> dict:
+    from .history_cells import bin_history_recording, history_site_bounds
+
+    def summarize(log: LoadedLog, _check_cancelled: Callable[[], None]) -> dict:
+        grids = bin_history_recording(log, site_center, grid_origin=grid_origin)
+        if not grids["5"]:
+            raise SourceUnavailable("no_paired_reception")
+        return {"grids": grids}
+
+    logs, counts = _build_history_logs(enumerate(records), summarize, progress, is_cancelled)
     return {
-        "logs": logs, "counts": dict(counts),
+        "logs": logs, "counts": counts,
         "siteBounds": history_site_bounds(logs),
     }
+
+
+def build_history_cubes(
+    records: Sequence[ReceptionLogRecord | Mapping[str, Any]],
+    site_center: tuple[float, float],
+    recording_ids: Iterable[int],
+    channel: str,
+    cell_size: float,
+    height_source: str,
+    *,
+    grid_origin: tuple[float, float] | None = None,
+    progress: Callable[[int, int, str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> dict:
+    """Load only the requested recording IDs from the owning site snapshot."""
+    from .heatmap_cubes import HEIGHT_SOURCES
+    from .history_cells import bin_history_cubes
+
+    if cell_size not in (2, 5) or height_source not in HEIGHT_SOURCES:
+        raise ValueError("Invalid history cube size or height source")
+    ids = list(recording_ids)
+    if any(type(record_id) is not int or not 0 <= record_id < len(records) for record_id in ids):
+        raise ValueError("Invalid recording ID for this history snapshot")
+    origin = grid_origin if grid_origin is not None else site_center
+
+    def summarize(log: LoadedLog, check_cancelled: Callable[[], None]) -> dict:
+        cubes, coverage = bin_history_cubes(
+            log, site_center, origin, channel, cell_size, height_source, check_cancelled,
+        )
+        if not coverage["eligibleReadings"]:
+            raise SourceUnavailable("no_paired_reception")
+        return {"cubes": cubes, "coverage": coverage}
+
+    selected = ((record_id, records[record_id]) for record_id in dict.fromkeys(ids))
+    logs, counts = _build_history_logs(selected, summarize, progress, is_cancelled, verify_after_read=True)
+    return {"logs": logs, "counts": counts}

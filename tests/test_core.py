@@ -689,7 +689,7 @@ def test_gps_map_html_renders_path_underlay_and_segment_overlays(tmp_path: Path)
     assert payload["altitudeFloorMeters"] == 12.0
     assert payload["mapMaxZoom"] == 19
     assert payload["mapFitMaxZoom"] == 17
-    assert payload["mapMaxPitch"] == 85
+    assert payload["mapMaxPitch"] == 89.9
     assert payload["rasterTileMaxZoom"] == 19
     assert payload["rasterTileUrls"] == ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"]
     assert payload["timeline"] == {
@@ -768,7 +768,7 @@ def test_gps_map_html_renders_path_underlay_and_segment_overlays(tmp_path: Path)
     assert "flightLayersAdded = true" in html
     assert "const mapMaxZoom = Number(flightData.mapMaxZoom) || 19;" in html
     assert "const mapFitMaxZoom = Number(flightData.mapFitMaxZoom) || Math.min(17, mapMaxZoom);" in html
-    assert "const mapMaxPitch = Number(flightData.mapMaxPitch) || 85;" in html
+    assert "const mapMaxPitch = Number(flightData.mapMaxPitch) || basemapConfig.groundLevelPitch;" in html
     assert "maxZoom: mapMaxZoom" in html
     assert "maxZoom: mapFitMaxZoom" in html
     assert "map.fitBounds(flightBounds" in html
@@ -776,7 +776,7 @@ def test_gps_map_html_renders_path_underlay_and_segment_overlays(tmp_path: Path)
     assert 'map.once("load", revealFlightPath)' in html
     assert "maxPitch: mapMaxPitch" in html
     assert "pitch: Math.min(54, mapMaxPitch)" in html
-    assert "requestedMode === \"ground\" ? Math.min(84, mapMaxPitch)" in html
+    assert "requestedMode === \"ground\" ? mapMaxPitch" in html
     assert "bearing: initialBearing" in html
     assert "map.dragRotate.enable()" in html
     assert "map.touchZoomRotate.enableRotation()" in html

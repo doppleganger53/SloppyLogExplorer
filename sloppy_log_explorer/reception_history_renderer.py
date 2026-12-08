@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .imagery_tiles import IMAGERY_TILE_JAVASCRIPT
 from .map_basemaps import BASEMAP_RUNTIME_JAVASCRIPT, build_basemap_config
-from .reception_map_renderer import _asset_uri, _json_for_script, _message_html
+from .reception_map_renderer import _asset_uri, _cube_layer_script, _json_for_script, _message_html
 
 
 def build_reception_history_html(payload: dict[str, object] | None, dark: bool = True) -> str:
@@ -28,6 +28,7 @@ def build_reception_history_html(payload: dict[str, object] | None, dark: bool =
     replacements = {
         "__THEME__": "dark" if dark else "light",
         "__MODEL__": (assets / "history-model.js").read_text(encoding="utf-8"),
+        "__RECEPTION_CUBES__": _cube_layer_script(),
         "__HISTORY__": _json_for_script(payload),
         "__BASEMAP_CONFIG__": _json_for_script(build_basemap_config(payload)),
         "__BASEMAP_RUNTIME__": BASEMAP_RUNTIME_JAVASCRIPT + IMAGERY_TILE_JAVASCRIPT,

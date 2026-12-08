@@ -20,6 +20,7 @@ from zipfile import BadZipFile
 import numpy as np
 import pandas as pd
 
+from .heatmap_cubes import HEIGHT_SOURCES, bin_reception_cubes, empty_height_coverage
 from .history_sources import READ_ERRORS, RecordingReader, RecordingSource, ScanCancelled, SourceUnavailable
 from .models import (
     DetectedSiteCluster,
@@ -1556,8 +1557,10 @@ def build_reception_heatmap(
     reference_column: str | None = None,
     normalization_mode: str | None = None,
     reference_range: tuple[float, float] | None = None,
+    *,
+    height_source: str | None = None,
 ) -> dict[str, object]:
-    """Aggregate full-log reception values into observed equal-flight cells."""
+    """Aggregate equal-flight ground cells, or cubes for a requested height source."""
     normalized_records = [_coerce_record(record) for record in records]
     cell_size = float(cell_size_m)
     if not math.isfinite(cell_size) or cell_size <= 0.0:
@@ -1582,8 +1585,13 @@ def build_reception_heatmap(
             raise ValueError("reference_range must contain two finite values")
         left, right = (float(reference_range[0]), float(reference_range[1]))
         applied_reference_range = (min(left, right), max(left, right))
+    if height_source is not None and height_source not in HEIGHT_SOURCES:
+        raise ValueError("Unknown height source")
     flight_medians: dict[tuple[int, int], list[float]] = defaultdict(list)
     sample_counts: dict[tuple[int, int], int] = defaultdict(int)
+    cube_medians: dict[tuple[int, int, int], list[float]] = defaultdict(list)
+    cube_counts: Counter[tuple[int, int, int]] = Counter()
+    height_coverage = empty_height_coverage()
     logs_used = 0
     missing_channel_count = 0
     missing_reference_count = 0
@@ -1597,6 +1605,8 @@ def build_reception_heatmap(
 
     for completed, record in enumerate(normalized_records, start=1):
         if is_cancelled is not None and is_cancelled():
+            if height_source is not None:
+                return {"status": "cancelled"}
             return {
                 "status": "cancelled",
                 "message": "Reception heatmap generation was cancelled.",
@@ -1625,10 +1635,13 @@ def build_reception_heatmap(
         try:
             with closing(RecordingReader(record.library_root, is_cancelled)) as reader:
                 source = reader.lookup(record.file_path)
-                if source.member is not None:
+                if height_source is not None or source.member is not None:
                     source.verify_fingerprint(record)
                 with reader.csv(source) as (csv_path, _, _):
                     log = load_log(csv_path, record.library_root)
+                if height_source is not None:
+                    reader.check_cancelled()
+                    reader.lookup(record.file_path).verify_fingerprint(record)
             gps = log.gps_columns
             source_columns = telemetry_group_columns(log.dataframe.columns, telemetry_column)
             if gps is None or not source_columns:
@@ -1682,6 +1695,21 @@ def build_reception_heatmap(
                             lambda value: math.log10(float(value)) if pd.notna(value) and float(value) > 0.0 else math.nan
                         )
                     ).where(valid)
+            paired_values = transformed_values.to_numpy(dtype=float, na_value=np.nan)
+            if height_source is not None:
+                cubes, coverage = bin_reception_cubes(
+                    log, site_rows, paired_values, site_center, cell_size, height_source, reader.check_cancelled,
+                )
+                for x, y, z, median, count in cubes:
+                    key = (int(x), int(y), int(z))
+                    cube_medians[key].append(float(median))
+                    cube_counts[key] += int(count)
+                height_coverage["eligibleRecordings"] += coverage["eligibleRecordings"]
+                height_coverage["eligibleReadings"] += coverage["eligibleReadings"]
+                for sensor in HEIGHT_SOURCES:
+                    height_coverage[sensor]["recordings"] += coverage[sensor]["recordings"]
+                    height_coverage[sensor]["readings"] += coverage[sensor]["readings"]
+                continue
             if reference_values is not None:
                 observed = reference_values[source_values.notna()].dropna()
                 if not observed.empty:
@@ -1691,7 +1719,7 @@ def build_reception_heatmap(
                 invalid_reference_sample_count += int((source_values.notna() & ~np.isfinite(transformed_values)).sum())
                 clamped_reference_sample_count += int((source_values.notna() & clamped_mask).sum())
             values_by_cell: dict[tuple[int, int], list[float]] = defaultdict(list)
-            for (_, lat, lon), value in zip(site_rows, transformed_values.to_numpy(dtype=float, na_value=np.nan)):
+            for (_, lat, lon), value in zip(site_rows, paired_values):
                 if math.isfinite(value):
                     key = reception_cell_key(lat, lon, site_center, cell_size)
                     values_by_cell[key].append(float(value))
@@ -1700,11 +1728,30 @@ def build_reception_heatmap(
                 for key, values in values_by_cell.items():
                     flight_medians[key].append(float(statistics.median(values)))
                     sample_counts[key] += len(values)
+        except ScanCancelled:
+            if height_source is not None:
+                return {"status": "cancelled"}
+            error_count += 1
         except Exception:
             error_count += 1
         finally:
             if progress is not None:
                 progress(completed, total, record.file_path.name)
+
+    if height_source is not None:
+        if is_cancelled is not None and is_cancelled():
+            return {"status": "cancelled"}
+        return {
+            "status": "ok" if cube_medians else "empty",
+            "origin": [site_center[1], site_center[0]],
+            "cell_size_m": cell_size,
+            "cubes": [
+                [*key, float(statistics.median(medians)), cube_counts[key], len(medians)]
+                for key, medians in sorted(cube_medians.items())
+            ],
+            "coverage": height_coverage,
+            "error_count": error_count,
+        }
 
     cells: list[ReceptionCell] = []
     viewport_points: list[tuple[float, float, int, int]] = []

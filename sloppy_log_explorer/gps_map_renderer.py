@@ -11,6 +11,7 @@ from .gps_measurement import MEASUREMENT_RUNTIME_JAVASCRIPT
 from .imagery_tiles import IMAGERY_TILE_JAVASCRIPT
 from .map_basemaps import (
     BASEMAP_RUNTIME_JAVASCRIPT,
+    MAP_GROUND_LEVEL_PITCH,
     OPENSTREETMAP_RASTER_TILE_MAX_ZOOM,
     OPENSTREETMAP_RASTER_TILE_URL,
     build_basemap_config,
@@ -19,7 +20,7 @@ from .map_basemaps import (
 MAPLIBRE_VERSION = "6.4.1"
 MAP_MAX_ZOOM = 19
 MAP_FIT_MAX_ZOOM = 17
-MAP_MAX_PITCH = 85
+MAP_MAX_PITCH = MAP_GROUND_LEVEL_PITCH
 ALTITUDE_EXAGGERATION = 5.0
 ALTITUDE_FLOOR_METERS = 12.0
 
@@ -256,6 +257,15 @@ def build_gps_map_html(payload: dict[str, object], dark: bool = True) -> str:
       background: #2f80ed;
       border-color: #2f80ed;
     }
+    #cameraControls label {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0 6px;
+      font: 12px Arial, sans-serif;
+      white-space: nowrap;
+      cursor: pointer;
+    }
     #map .maplibregl-ctrl-top-left { z-index: 12; }
     #measurementControls {
       max-width: min(300px, calc(100vw - 115px));
@@ -393,6 +403,14 @@ def build_gps_map_html(payload: dict[str, object], dark: bool = True) -> str:
     @media (max-width: 700px) {
       #map .maplibregl-ctrl-top-left { top: 54px; }
     }
+    @media (max-width: 420px) {
+      #cameraControls {
+        display: grid;
+        grid-template-columns: repeat(3, auto);
+      }
+      #cameraControls label { grid-column: 1 / -1; justify-content: center; }
+      #map .maplibregl-ctrl-top-left { top: 72px; }
+    }
   </style>
 </head>
 <body>
@@ -413,6 +431,7 @@ def build_gps_map_html(payload: dict[str, object], dark: bool = True) -> str:
     <button type="button" data-camera-mode="top" title="Top-down map view">Top</button>
     <button type="button" data-camera-mode="orbit" title="Oblique 3D flight view" aria-pressed="true">3D</button>
     <button type="button" data-camera-mode="ground" title="Near-ground flight path view">Ground</button>
+    <label><input type="checkbox" id="exaggerateAltitude" checked>Exaggerate altitude (5×)</label>
   </div>
   <div id="playbackOverlay" aria-label="GPS playback" hidden>
     <button type="button" id="playPauseButton" title="Play or pause flight playback">Play</button>
@@ -437,7 +456,7 @@ def build_gps_map_html(payload: dict[str, object], dark: bool = True) -> str:
     const basemapConfig = __BASEMAP_CONFIG__;
     const mapMaxZoom = Number(flightData.mapMaxZoom) || 19;
     const mapFitMaxZoom = Number(flightData.mapFitMaxZoom) || Math.min(17, mapMaxZoom);
-    const mapMaxPitch = Number(flightData.mapMaxPitch) || 85;
+    const mapMaxPitch = Number(flightData.mapMaxPitch) || basemapConfig.groundLevelPitch;
     const rasterTileUrls = Array.isArray(flightData.rasterTileUrls) && flightData.rasterTileUrls.length
       ? flightData.rasterTileUrls
       : ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"];
@@ -452,9 +471,10 @@ def build_gps_map_html(payload: dict[str, object], dark: bool = True) -> str:
     const altitudeBase = Number.isFinite(Number(altitudeStats.baseMeters))
       ? Number(altitudeStats.baseMeters)
       : 0;
-    const altitudeScale = Number.isFinite(Number(flightData.altitudeScale))
+    const exaggeratedAltitudeScale = Number.isFinite(Number(flightData.altitudeScale))
       ? Number(flightData.altitudeScale)
       : 5;
+    let altitudeScale = exaggeratedAltitudeScale;
     const altitudeFloorMeters = Number.isFinite(Number(flightData.altitudeFloorMeters))
       ? Number(flightData.altitudeFloorMeters)
       : 12;
@@ -478,6 +498,7 @@ def build_gps_map_html(payload: dict[str, object], dark: bool = True) -> str:
     const legendMax = document.getElementById("legendMax");
     const statusOverlay = document.getElementById("statusOverlay");
     const cameraControls = document.getElementById("cameraControls");
+    const exaggerateAltitude = document.getElementById("exaggerateAltitude");
     const flightCanvas = document.getElementById("flightCanvas");
     const flightCanvasContext = flightCanvas ? flightCanvas.getContext("2d") : null;
     const currentPointReadout = document.getElementById("currentPointReadout");
@@ -938,6 +959,13 @@ __MEASUREMENT_RUNTIME__
       return Math.max(0, (Number(point.alt) - altitudeBase) * altitudeScale + altitudeFloorMeters);
     }
 
+    function updateAltitudeExaggeration() {
+      altitudeScale = exaggerateAltitude.checked ? exaggeratedAltitudeScale : 1;
+      scheduleFlightCanvasDraw();
+      map.triggerRepaint();
+      debugMapState();
+    }
+
     function colorToRgba(color, alpha) {
       const fallback = [0.33, 0.85, 0.47, alpha];
       if (typeof color !== "string" || !/^#[0-9a-fA-F]{6}$/.test(color)) {
@@ -1133,13 +1161,14 @@ __MEASUREMENT_RUNTIME__
     }
 
     function makeFlightElevationLayer() {
-      const renderData = buildElevationRenderData();
       return {
         id: "flight-elevation-layer",
         type: "custom",
         renderingMode: "3d",
 
         onAdd: function(_map, gl) {
+          const renderData = buildElevationRenderData();
+          this.geometryScale = altitudeScale;
           this.program = createElevationProgram(gl);
           this.positionLocation = gl.getAttribLocation(this.program, "a_pos");
           this.colorLocation = gl.getAttribLocation(this.program, "a_color");
@@ -1164,6 +1193,14 @@ __MEASUREMENT_RUNTIME__
           try {
             if (!this.program || !this.ribbonVertexCount) {
               return;
+            }
+            if (this.geometryScale !== altitudeScale) {
+              const renderData = buildElevationRenderData();
+              gl.bindBuffer(gl.ARRAY_BUFFER, this.ribbonPositionBuffer);
+              gl.bufferSubData(gl.ARRAY_BUFFER, 0, renderData.ribbonPositions);
+              gl.bindBuffer(gl.ARRAY_BUFFER, this.guidePositionBuffer);
+              gl.bufferSubData(gl.ARRAY_BUFFER, 0, renderData.guidePositions);
+              this.geometryScale = altitudeScale;
             }
             const matrix = matrixForUniform(renderArgs);
             gl.useProgram(this.program);
@@ -1644,7 +1681,7 @@ __MEASUREMENT_RUNTIME__
       const fit = !!(options && options.fit);
       const modePitch = requestedMode === "top"
         ? 0
-        : (requestedMode === "ground" ? Math.min(84, mapMaxPitch) : Math.min(54, mapMaxPitch));
+        : (requestedMode === "ground" ? mapMaxPitch : Math.min(54, mapMaxPitch));
       const modeBearing = requestedMode === "top" ? 0 : initialBearing;
       const centerPoint = requestedMode === "ground"
         ? coordinateFromPoint(flightData.points[0])
@@ -1797,6 +1834,7 @@ __MEASUREMENT_RUNTIME__
       updateBasemapAttribution();
       map.on("moveend", updateBasemapAttribution);
       map.on("style.load", reapplyBasemapState);
+      exaggerateAltitude.addEventListener("change", updateAltitudeExaggeration);
       if (cameraControls) {
         cameraControls.addEventListener("click", (event) => {
           const button = event.target && event.target.closest

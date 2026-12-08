@@ -25,6 +25,8 @@ _COORDINATE_DECIMAL_RE = re.compile(
     r"(?P<prefix>[NSEW])?\s*(?P<value>[+-]?\d+(?:\.\d+)?)\s*(?P<suffix>[NSEW])?",
     re.IGNORECASE,
 )
+_COORDINATE_ALTITUDE_UNIT_RE = re.compile(r"\s*\(?\s*(ft|feet|m|metres?|meters?)\b", re.IGNORECASE)
+_METRES_PER_FOOT = 0.3048
 _NON_POSITION_GPS_TOKENS = (
     "alt",
     "course",
@@ -385,7 +387,9 @@ def _signed_coordinate(value: float, hemisphere: str | None) -> float:
     return value
 
 
-def _parse_coordinate_text(text: str) -> tuple[float, float, float | None] | None:
+def _parse_coordinate_text(
+    text: str, *, altitude_metres_per_unit: float | None = None,
+) -> tuple[float, float, float | None] | None:
     cleaned = text.strip().strip("()[]{}").replace("−", "-")
     if not cleaned:
         return None
@@ -393,36 +397,44 @@ def _parse_coordinate_text(text: str) -> tuple[float, float, float | None] | Non
     if not _COORDINATE_SEPARATOR_RE.search(cleaned):
         return None
 
-    tokens: list[tuple[float, str | None]] = []
+    tokens: list[tuple[float, str | None, int]] = []
     for match in _COORDINATE_DECIMAL_RE.finditer(cleaned):
         raw_value = match.group("value")
         if raw_value is None:
             continue
         hemisphere = (match.group("prefix") or match.group("suffix") or "").upper() or None
         try:
-            tokens.append((float(raw_value), hemisphere))
+            tokens.append((float(raw_value), hemisphere, match.end()))
         except ValueError:
             continue
     if len(tokens) not in {2, 3}:
         return None
 
-    lat_from_hemi = [_signed_coordinate(value, hemi) for value, hemi in tokens if hemi in {"N", "S"}]
-    lon_from_hemi = [_signed_coordinate(value, hemi) for value, hemi in tokens if hemi in {"E", "W"}]
+    lat_from_hemi = [_signed_coordinate(value, hemi) for value, hemi, _ in tokens if hemi in {"N", "S"}]
+    lon_from_hemi = [_signed_coordinate(value, hemi) for value, hemi, _ in tokens if hemi in {"E", "W"}]
     if lat_from_hemi and lon_from_hemi:
         lat = lat_from_hemi[0]
         lon = lon_from_hemi[0]
-        altitude = next((value for value, hemi in tokens if hemi is None), None)
+        altitude_token = next((token for token in tokens if token[1] is None), None)
     else:
-        values = [_signed_coordinate(value, hemi) for value, hemi in tokens]
-        first, second = values[0], values[1]
+        first, second = (_signed_coordinate(value, hemi) for value, hemi, _ in tokens[:2])
         if abs(first) > 90 and abs(second) <= 90:
             lon, lat = first, second
         else:
             lat, lon = first, second
-        altitude = values[2] if len(values) == 3 else None
+        altitude_token = tokens[2] if len(tokens) == 3 else None
 
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         return None
+    altitude = None
+    if altitude_token is not None:
+        value, hemisphere, end = altitude_token
+        altitude = _signed_coordinate(value, hemisphere)
+        if altitude_metres_per_unit is not None:
+            unit = _COORDINATE_ALTITUDE_UNIT_RE.match(cleaned, end)
+            if unit is not None:
+                altitude_metres_per_unit = _METRES_PER_FOOT if unit[1].lower() in {"ft", "feet"} else 1.0
+            altitude *= altitude_metres_per_unit
     return lat, lon, altitude
 
 
@@ -525,6 +537,7 @@ def _detect_coordinate_string_gps(df: pd.DataFrame, numeric_columns: list[str]) 
         latitude_label=f"{column} (lat)",
         longitude_label=f"{column} (lon)",
         altitude_label=altitude_label,
+        position_column=column,
     )
 
 
