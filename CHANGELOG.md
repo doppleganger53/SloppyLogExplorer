@@ -4,6 +4,32 @@ All notable changes to Sloppy Log Explorer are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+This may be the last Python release of Sloppy Log Explorer. Follow the Rust rewrite at [RustyLogExplorer](https://github.com/doppleganger53/RustyLogExplorer).
+
+### Added
+
+- Explore telemetry by height in the **Combined heatmap** and **Reception history** views. Switch from the default 2D display to an interactive 3D view. The selected 2 m or 5 m grid sets the cube size on all three axes, and cube inspection shows the height band, metric value, and sample and recording counts. The existing color limits, opacity, and applicable metric normalization and weighting carry over. (#60, #62, #63)
+- Choose GPS altitude or the separate **Altitude (m)** sensor as the HeatMap height source and see how many recordings and readings have usable height data. The display assumes the selected readings are height above a flat site surface, converts GPS feet to metres, and places negative heights at the surface. (#60, #63)
+- Rotate and inspect Reception History in 3D with street maps, imagery, or the tile-free **Offline grid**. The timeline keeps scrubbing and playing across 2D and 3D. Switching back restores the 2D viewport and keeps the pinned ground-cell trend. (#60, #63)
+- Toggle **Exaggerate altitude (5×)** on the Flight Map. It defaults to 5× and switches to 1× in place, preserving the camera, playback position, and recorded altitude values. (#61, #63)
+
+### Changed
+
+- Flight Map, Combined HeatMap, and Reception History immediately draw reusable cached NAIP and NASA GIBS imagery and check for updates in the background. A shared 256 MiB cache persists across launches and evicts the least recently used tiles. Refreshes honor provider caching rules, prioritize tiles missing from the cache, and share work across map views. (#58, #59)
+- Imagery refreshes replace only tiles with changed, usable imagery without resetting the camera. Unchanged responses leave existing pixels in place, and comparable acquisition dates help prefer newer images. Confirmed coverage loss reveals the fallback layer. Cached imagery remains available for previously visited areas and zoom levels when provider rules allow reuse. (#58, #59)
+- Clarified repository workflows for research, local changes, issues, and releases. Issue preflight now verifies the intended branch and checks for unreviewed local edits. (a6eba62)
+
+### Fixed
+
+- Ready the Flight Map and Combined HeatMap even when NAIP requests are slow or time out. Preserve valid cached imagery through interrupted zooms, and keep it visible during temporary provider outages or rate limits where provider rules permit. (#58, #59)
+- Preserve valid imagery fallback tiles and keep refresh schedules consistent when stale tiles expire or providers return a partial HTTP 304 response. (#59, #63)
+- Honor feet and metres in inline GPS altitude headers when preparing 3D HeatMaps. (#63)
+- Stabilize the Windows WebEngine tests for imagery timeouts and background refresh.
+
+[Full comparison from v0.3.0 to v0.4.0](https://github.com/doppleganger53/SloppyLogExplorer/compare/v0.3.0...v0.4.0)
+
 ## [0.3.0] - 2026-11-27
 
 ### Added
