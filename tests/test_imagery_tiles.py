@@ -128,9 +128,6 @@ def run_protocol_checks(root: Path) -> None:
                 conditional_counts[path] += 1
 
             cfg = tile_config.get(path, {})
-            if cfg.get("delay_once") and counts[path] == 1:
-                time.sleep(float(cfg["delay_once"]))
-
             status = int(cfg.get("status", 200))
             if path in failing or (path == "/flaky" and counts[path] == 1):
                 status = 503
@@ -736,14 +733,34 @@ def run_protocol_checks(root: Path) -> None:
         assert load(page, "/abort-cached") == green_color
         failing.clear()
 
-        # 6c) Foreground TimeoutError fails promptly after 1 attempt (not 3x)
-        tile_config["/slow-timeout"] = {"delay_once": 1.0, "body": green, "control": "max-age=3600"}
-        # Make every attempt slow, not just the first
-        tile_config["/slow-timeout"]["status"] = 200
+        # 6c) Keep the request pending until Chromium's actual timeout fires.
+        # A timed server response can race the timer on a busy CI runner.
         open_map(page, "timeout-once", "{fetchTimeoutMs: 150}")
-        # Trigger slow response on attempt 0
-        assert load(page, "/slow-timeout") == "failed"
-        assert counts["/slow-timeout"] == 1
+        slow_tile_url = json.dumps("sle-imagery://" + base + "/slow-timeout")
+        timeout_outcome = eval_async(
+            page,
+            f"""(async () => {{
+              const originalFetch = window.fetch;
+              let attempts = 0;
+              window.fetch = (_url, {{signal}}) => {{
+                attempts += 1;
+                return new Promise((_, reject) => {{
+                  if (signal.aborted) reject(signal.reason);
+                  else signal.addEventListener("abort", () => reject(signal.reason), {{once: true}});
+                }});
+              }};
+              try {{
+                const result = await loadTile({{url: {slow_tile_url}}}, new AbortController());
+                result.data.close();
+                return {{error: null, attempts}};
+              }} catch (error) {{
+                return {{error: error.name, attempts}};
+              }} finally {{
+                window.fetch = originalFetch;
+              }}
+            }})()""",
+        )
+        assert timeout_outcome == {"error": "TimeoutError", "attempts": 1}
 
         # 7) Unavailable storage (indexedDB throws) still loads tiles from network
         page_no_db = QWebEnginePage(profile)
@@ -1031,11 +1048,18 @@ def run_maplibre_checks(root: Path, *, restart_only: bool = False) -> None:
             pg,
             "window.__idleDone = false; window.__sloppyImageryLoader.whenIdle().then(() => window.__idleDone = true); true;",
         )
-        for _ in range(150):
-            _run_event_loop(30)
+        # Software-rendered MapLibre and the background tile queue share the
+        # renderer on Windows CI. Allow up to one default fetch timeout to settle.
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            _run_event_loop(75)
             if _run_js(pg, "window.__idleDone"):
                 return
-        raise AssertionError("Loader did not reach idle")
+        outstanding = _run_js(pg, "window.__sloppyImageryLoader.inFlightCount()")
+        raise AssertionError(
+            f"Loader did not reach idle in {pg.url().fileName()}: "
+            f"{outstanding} queued or active revalidations, JS errors: {js_errors}"
+        )
 
     def close_view(v: QWebEngineView, pg: QWebEnginePage) -> None:
         from PyQt6 import sip

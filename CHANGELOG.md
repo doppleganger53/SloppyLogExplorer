@@ -26,6 +26,7 @@ This may be the last Python release of Sloppy Log Explorer. Follow the Rust rewr
 - Ready the Flight Map and Combined HeatMap even when NAIP requests are slow or time out. Preserve valid cached imagery through interrupted zooms, and keep it visible during temporary provider outages or rate limits where provider rules permit. (#58, #59)
 - Preserve valid imagery fallback tiles and keep refresh schedules consistent when stale tiles expire or providers return a partial HTTP 304 response. (#59, #63)
 - Honor feet and metres in inline GPS altitude headers when preparing 3D HeatMaps. (#63)
+- Stabilize the Windows WebEngine tests for imagery timeouts and background refresh.
 
 [Full comparison from v0.3.0 to v0.4.0](https://github.com/doppleganger53/SloppyLogExplorer/compare/v0.3.0...v0.4.0)
 
